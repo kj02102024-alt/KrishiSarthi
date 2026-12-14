@@ -46,36 +46,13 @@ function resetGrecaptcha() {
   }
 }
 
-async function ensureRecaptcha() {
-  const container = document.getElementById("recaptcha-container");
-  if (!container) {
-    throw new Error("Missing #recaptcha-container in the DOM");
-  }
-
-  if (window.recaptchaVerifier) {
-    return window.recaptchaVerifier;
-  }
-
-  window.recaptchaVerifier = new RecaptchaVerifier(auth, "recaptcha-container", {
-    size: "invisible",
-    callback: () => {
-      console.info("[KrishiAuth] reCAPTCHA solved");
-    },
-    "expired-callback": () => {
-      console.warn("[KrishiAuth] reCAPTCHA expired — resetting widget");
-      resetGrecaptcha();
-    },
-  });
-
-  window.recaptchaWidgetId = await window.recaptchaVerifier.render();
-  return window.recaptchaVerifier;
-}
-
-function clearVerifier() {
+export function clearVerifier() {
   try {
-    if (window.recaptchaVerifier) window.recaptchaVerifier.clear();
+    if (window.recaptchaVerifier && typeof window.recaptchaVerifier.clear === "function") {
+      window.recaptchaVerifier.clear();
+    }
   } catch (error) {
-    console.warn("[KrishiAuth] verifier already cleared:", error);
+    console.warn("[KrishiAuth] verifier clear notice:", error);
   }
   window.recaptchaVerifier = null;
   window.recaptchaWidgetId = null;
@@ -83,33 +60,82 @@ function clearVerifier() {
   if (container) container.innerHTML = "";
 }
 
+async function ensureRecaptcha() {
+  const container = document.getElementById("recaptcha-container");
+  if (!container) {
+    throw new Error("Missing #recaptcha-container in the DOM");
+  }
+
+  // Clear any stale verifier or consumed token before creating a fresh one
+  clearVerifier();
+
+  window.recaptchaVerifier = new RecaptchaVerifier(auth, "recaptcha-container", {
+    size: "invisible",
+    callback: () => {
+      console.info("[KrishiAuth] reCAPTCHA challenge resolved successfully");
+    },
+    "expired-callback": () => {
+      console.warn("[KrishiAuth] reCAPTCHA token expired — clearing verifier for retry");
+      clearVerifier();
+    },
+  });
+
+  window.recaptchaWidgetId = await window.recaptchaVerifier.render();
+  return window.recaptchaVerifier;
+}
+
 function logDomainHelp(error) {
   const host = window.location.hostname;
-  console.group("[KrishiAuth] Firebase Phone Auth setup");
+  console.group("[KrishiAuth] Firebase Phone Auth Live Diagnostics");
   console.info("Current origin:", window.location.origin);
-  console.info("Add this hostname under Firebase Console → Authentication → Settings → Authorized domains:");
-  console.info(" ", host);
-  console.info("Also keep: localhost, 127.0.0.1");
-  console.info("Add test numbers under Authentication → Sign-in method → Phone → Phone numbers for testing.");
-  if (error) console.error("Auth error:", error.code, error.message);
+  console.info("Hostname:", host);
+  console.info("Firebase Project:", firebaseConfig.projectId);
+  console.info("1. Firebase Console → Authentication → Settings → Authorized domains: ensure", host, "is listed.");
+  console.info("2. Firebase Billing: Real SMS requires the Blaze (Pay-as-you-go) plan.");
+  console.info("3. SMS Region Policy: Firebase Console → Authentication → Settings → SMS Region Policy: ensure India (+91) is allowed.");
+  console.info("4. App Check: If App Check is enabled, ensure web reCAPTCHA provider is registered.");
+  if (error) console.error("Error Code:", error.code, "Message:", error.message);
   console.groupEnd();
 }
 
 function friendlyAuthError(error) {
   const code = error?.code || "";
-  if (code === "auth/invalid-phone-number") return "Invalid phone number. Use a 10-digit Indian mobile number.";
-  if (code === "auth/too-many-requests") return "Too many OTP attempts. Wait a few minutes or use a Firebase test number.";
-  if (code === "auth/quota-exceeded") return "SMS quota exceeded. Add a test phone number in Firebase Console or enable billing.";
-  if (code === "auth/captcha-check-failed") return "reCAPTCHA failed. Refresh the page and try again.";
+  const msg = error?.message || "";
+
+  if (code === "auth/invalid-phone-number") {
+    return "Invalid phone number. Please enter a valid 10-digit Indian mobile number.";
+  }
+  if (code === "auth/quota-exceeded") {
+    return "SMS quota exceeded. Real SMS requires the Firebase Blaze plan and India (+91) enabled in SMS Region Policy.";
+  }
+  if (code === "auth/billing-not-enabled") {
+    return "Firebase billing not enabled. Real phone numbers require upgrading to the Firebase Blaze (Pay-as-you-go) plan.";
+  }
+  if (code === "auth/operation-not-allowed") {
+    return "Phone Auth is disabled or restricted for this country in Firebase Console (Check SMS Region Policy).";
+  }
+  if (code === "auth/too-many-requests") {
+    return "Too many OTP attempts. Google has temporarily throttled requests for this number/IP. Please wait a few minutes.";
+  }
+  if (code === "auth/captcha-check-failed") {
+    return "reCAPTCHA check failed or was closed. Please try sending OTP again.";
+  }
   if (code === "auth/invalid-app-credential" || code === "auth/argument-error") {
-    return `Phone Auth is blocked for ${window.location.hostname}. Add this domain in Firebase Authorized domains, then retry.`;
+    return `Phone Auth blocked for ${window.location.hostname}. Add this domain to Firebase Console → Authentication → Settings → Authorized domains.`;
   }
   if (code === "auth/unauthorized-domain") {
-    return `Unauthorized domain (${window.location.hostname}). Add it in Firebase Console → Authorized domains.`;
+    return `Unauthorized domain (${window.location.hostname}). Add it to Firebase Console → Authorized domains.`;
   }
-  if (code === "auth/invalid-verification-code") return "Incorrect OTP. Check the 6-digit code and try again.";
-  if (code === "auth/code-expired") return "OTP expired. Go back and resend a new code.";
-  return error?.message || "OTP request failed";
+  if (code === "auth/app-not-authorized") {
+    return "This application is not authorized to use Firebase Authentication with this API key or domain.";
+  }
+  if (code === "auth/invalid-verification-code") {
+    return "Incorrect OTP. Please enter the correct 6-digit code received on your phone.";
+  }
+  if (code === "auth/code-expired") {
+    return "The OTP has expired. Please click 'Resend OTP' to receive a new code.";
+  }
+  return msg || "Unable to send OTP. Please check your network and Firebase settings.";
 }
 
 function otpBoxes() {

@@ -1,10 +1,13 @@
 import express from 'express';
 import dotenv from 'dotenv';
 import mongoose from 'mongoose';
-import webhookRouter from '../routes/webhook.js';
-import chatRouter from '../routes/chat.js';
-import listingsRouter from '../routes/listings.js';
-import translateRouter from '../routes/translate.js';
+import webhookRouter from './routes/webhook.js';
+import chatRouter from './routes/chat.js';
+import listingsRouter from './routes/listings.js';
+import translateRouter from './routes/translate.js';
+import ordersRouter from './routes/orders.js';
+import logisticsRouter from './routes/logistics.js';
+import poolingRouter from './routes/pooling.js';
 
 dotenv.config();
 
@@ -19,6 +22,9 @@ app.use(express.static('.'));
 app.use('/', webhookRouter);
 app.use('/api', chatRouter);
 app.use('/api', listingsRouter);
+app.use('/api', ordersRouter);
+app.use('/api', logisticsRouter);
+app.use('/api', poolingRouter);
 app.use('/api/translate', translateRouter);
 
 app.get('/health', (req, res) => {
