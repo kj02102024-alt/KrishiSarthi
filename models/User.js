@@ -1,14 +1,19 @@
-import mongoose from "mongoose";
+import mongoose from 'mongoose';
+
 const userSchema = new mongoose.Schema(
   {
-    // Last 10 digits — matches website login (+91XXXXXXXXXX)
-    phone: { type: String, required: true, unique: true, index: true },
-    // Full WhatsApp Cloud API wa_id, e.g. 9198XXXXXXXX
-    whatsappId: { type: String, index: true },
-    name: { type: String, default: "Farmer" },
-    role: { type: String, default: "Farmer" },
-    source: { type: String, default: "whatsapp" },
+    // Legacy WhatsApp and web identities remain supported.
+    phone: { type: String, unique: true, sparse: true, index: true, trim: true },
+    whatsappId: { type: String, index: true, sparse: true },
+    firebaseUid: { type: String, unique: true, sparse: true, index: true },
+    name: { type: String, default: 'Farmer', trim: true, maxlength: 80 },
+    role: { type: String, enum: ['Farmer', 'Consumer', 'Trader'], default: 'Farmer', index: true },
+    source: { type: String, default: 'whatsapp' },
+    location: { type: String, default: '', trim: true, maxlength: 160 },
+    language: { type: String, default: 'en', trim: true, maxlength: 12 },
+    avatarUrl: { type: String, default: '', trim: true, maxlength: 500 },
   },
-  { timestamps: true }
+  { timestamps: true },
 );
-export default mongoose.model("User", userSchema);
+
+export default mongoose.models.User || mongoose.model('User', userSchema);

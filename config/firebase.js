@@ -1,26 +1,37 @@
-import admin from "firebase-admin";
-import dotenv from "dotenv";
+import admin from 'firebase-admin';
 
-dotenv.config();
-
-let db = null;
-
-try {
-  const privateKey = process.env.FIREBASE_PRIVATE_KEY;
-  if (!admin.apps.length && privateKey && !privateKey.includes("YOUR_KEY_HERE")) {
-    admin.initializeApp({
-      credential: admin.credential.cert({
-        type: "service_account",
-        project_id: process.env.FIREBASE_PROJECT_ID,
-        private_key: privateKey.replace(/\\n/g, "\n"),
-        client_email: process.env.FIREBASE_CLIENT_EMAIL,
-        token_uri: "https://oauth2.googleapis.com/token",
-      }),
-    });
-    db = admin.firestore();
-  }
-} catch (e) {
-  console.log("Firebase skipped for local test.");
+export function isFirebaseConfigured(env = process.env) {
+  const privateKey = env.FIREBASE_PRIVATE_KEY || '';
+  return Boolean(
+    env.FIREBASE_PROJECT_ID
+    && env.FIREBASE_CLIENT_EMAIL
+    && privateKey.length > 100
+    && !/YOUR_KEY_HERE|REDACTED|your-private-key/i.test(privateKey)
+  );
 }
 
-export { db, admin };
+function firebaseApp(env) {
+  const existing = admin.apps.find((app) => app?.name === `krishisarthi-${env.FIREBASE_PROJECT_ID}`)
+    || admin.apps[0];
+  if (existing) return existing;
+  return admin.initializeApp({
+    credential: admin.credential.cert({
+      projectId: env.FIREBASE_PROJECT_ID,
+      clientEmail: env.FIREBASE_CLIENT_EMAIL,
+      privateKey: env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n'),
+    }),
+    projectId: env.FIREBASE_PROJECT_ID,
+  }, `krishisarthi-${env.FIREBASE_PROJECT_ID}`);
+}
+
+export function createFirebaseVerifier(env = process.env) {
+  if (!isFirebaseConfigured(env)) return null;
+  return async (idToken) => {
+    const decoded = await firebaseApp(env).auth().verifyIdToken(idToken, true);
+    return decoded;
+  };
+}
+
+// Kept as a compatibility export. Firestore is deliberately never initialized.
+const db = null;
+export { admin, db };

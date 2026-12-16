@@ -1,22 +1,32 @@
 {
   "name": "krishisarthi",
   "version": "1.0.0",
-  "description": "Direct voice-first agricultural ecosystem with WhatsApp integration",
+  "description": "Secure farmer-to-buyer marketplace with demand matching, shared logistics and voice-first accessibility",
   "main": "server.js",
   "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "node --watch server.js",
+    "build": "tailwindcss -c tailwind.config.js -i public/css/input.css -o public/css/app.css --minify",
+    "test": "node --test --test-concurrency=1 tests/*.test.js frontend-tests/*.test.js",
+    "test:backend": "node --test --test-concurrency=1 tests/*.test.js",
+    "test:frontend": "node --test --test-concurrency=1 frontend-tests/*.test.js",
+    "migrate": "node scripts/migrate-legacy.js",
+    "seed": "node scripts/seed-demo.js"
   },
   "dependencies": {
-    "@google/genai": "^2.23.0",
-    "@google/generative-ai": "^0.24.1",
-    "axios": "^1.7.7",
-    "cors": "^2.8.6",
-    "dotenv": "^16.4.5",
-    "express": "^4.21.0",
-    "firebase-admin": "^12.5.0",
-    "mongoose": "^9.10.1",
-    "multer": "^1.4.5-lts.1"
+    "axios": "^1.20.0",
+    "dotenv": "^16.6.1",
+    "express": "^4.22.3",
+    "firebase-admin": "^14.7.0",
+    "mongoose": "^9.12.2"
+  },
+  "devDependencies": {
+    "mongodb-memory-server": "^12.0.0",
+    "supertest": "^7.3.2",
+    "tailwindcss": "^3.4.17"
   }
 }

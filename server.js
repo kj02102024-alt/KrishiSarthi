@@ -1,57 +1,47 @@
-import express from 'express';
 import dotenv from 'dotenv';
 import mongoose from 'mongoose';
-import webhookRouter from './routes/webhook.js';
-import chatRouter from './routes/chat.js';
-import listingsRouter from './routes/listings.js';
-import translateRouter from './routes/translate.js';
-import ordersRouter from './routes/orders.js';
-import logisticsRouter from './routes/logistics.js';
-import poolingRouter from './routes/pooling.js';
+import { createApp } from './app.js';
 
 dotenv.config();
 
-const app = express();
-const PORT = process.env.PORT || 3000;
-
-app.use(express.json({ limit: '20mb' }));
-app.use(express.urlencoded({ extended: true }));
-app.use(express.static('.'));
-
-// WhatsApp Cloud API: GET /webhook (verify) and POST /webhook (events)
-app.use('/', webhookRouter);
-app.use('/api', chatRouter);
-app.use('/api', listingsRouter);
-app.use('/api', ordersRouter);
-app.use('/api', logisticsRouter);
-app.use('/api', poolingRouter);
-app.use('/api/translate', translateRouter);
-
-app.get('/health', (req, res) => {
-  res.json({
-    status: 'ok',
-    service: 'KrishiSarthi Backend',
-    mongo: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
-  });
-});
+const PORT = Number(process.env.PORT) || 3000;
+const app = createApp();
+let server;
 
 async function start() {
+  if (process.env.NODE_ENV === 'production' && (!process.env.SESSION_SECRET || process.env.SESSION_SECRET.length < 32)) {
+    throw new Error('SESSION_SECRET with at least 32 characters is required in production.');
+  }
   const uri = process.env.MONGODB_URI;
-  if (uri) {
-    try {
-      await mongoose.connect(uri);
-      console.log('Connected to MongoDB Atlas');
-    } catch (err) {
-      console.error('MongoDB connection failed:', err.message);
-    }
+  if (!uri) {
+    if (process.env.NODE_ENV === 'production') throw new Error('MONGODB_URI is required in production.');
+    console.warn('MONGODB_URI is not set. The server will start in a degraded state; database operations will fail honestly.');
   } else {
-    console.warn('MONGODB_URI is not set. WhatsApp listings will not persist.');
+    try {
+      await mongoose.connect(uri, { dbName: process.env.MONGODB_DB_NAME || undefined, serverSelectionTimeoutMS: 10000 });
+      console.log('Connected to MongoDB');
+    } catch (error) {
+      if (process.env.NODE_ENV === 'production') throw error;
+      console.error(`MongoDB connection failed: ${error.message}. Starting in degraded mode.`);
+    }
   }
 
-  app.listen(PORT, () => {
-    console.log(`KrishiSarthi backend running on port ${PORT}`);
-    console.log(`WhatsApp webhook: GET/POST http://localhost:${PORT}/webhook`);
+  server = app.listen(PORT, () => {
+    console.log(`KrishiSarthi listening on http://localhost:${PORT}`);
+    console.log(`WhatsApp webhook: http://localhost:${PORT}/webhook`);
   });
 }
 
-start();
+async function shutdown(signal) {
+  console.log(`${signal} received; closing KrishiSarthi cleanly.`);
+  if (server) await new Promise(resolve => server.close(resolve));
+  await mongoose.disconnect();
+  process.exit(0);
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+
+start().catch(error => {
+  console.error(`KrishiSarthi startup failed: ${error.message}`);
+  process.exit(1);
+});

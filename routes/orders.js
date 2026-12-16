@@ -1,200 +1,207 @@
-import { Router } from "express";
-import Order from "../models/Order.js";
-import {
-  sendOrderConfirmation,
-  sendOrderStatusUpdate,
-} from "../services/whatsappService.js";
+import crypto from 'node:crypto';
+import mongoose from 'mongoose';
+import { Router } from 'express';
+import Order from '../models/Order.js';
+import Listing from '../models/Listing.js';
+import WholesaleLot from '../models/WholesaleLot.js';
+import User from '../models/User.js';
+import { requireDatabase } from '../middleware/database.js';
+import { asyncHandler, httpError, objectId, pagination, paginationMeta } from '../utils/http.js';
+import { PAYMENT_LABEL, serializeOrder } from '../utils/orders.js';
+import { serializeId } from '../utils/serializers.js';
 
 const router = Router();
+router.use(requireDatabase, (req, res, next) => req.app.locals.auth.requireAuth(req, res, next));
 
-function normalizePhone(raw) {
-  return String(raw || "").replace(/\D/g, "").slice(-10);
+const MODELS = { Local: Listing, Wholesale: WholesaleLot };
+const MODEL_NAMES = { Local: 'Listing', Wholesale: 'WholesaleLot' };
+const TRANSITIONS = {
+  'Order Placed': ['Confirmed', 'Dispatched', 'Cancelled'],
+  Confirmed: ['Dispatched', 'Cancelled'],
+  Dispatched: ['In Transit'],
+  'In Transit': ['Delivered'],
+  Delivered: [],
+  Cancelled: [],
+};
+
+function money(value) {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
-// Generate human-friendly order ID e.g. ORD-M18X9A-4021
-function generateOrderId() {
-  const timeHex = Date.now().toString(36).toUpperCase();
-  const randNum = Math.floor(1000 + Math.random() * 9000);
-  return `ORD-${timeHex}-${randNum}`;
+async function findOrder(id) {
+  const conditions = [{ orderId: id }];
+  if (mongoose.isValidObjectId(id)) conditions.unshift({ _id: id });
+  const order = await Order.findOne({ $or: conditions });
+  if (!order) throw httpError(404, 'Order not found', 'NOT_FOUND');
+  return order;
 }
 
-/**
- * POST /api/orders or /orders
- * Create a new order with escrow status "Order Placed"
- */
-router.post(["/", "/orders"], async (req, res) => {
-  try {
-    const {
-      buyerPhone,
-      buyerName,
-      sellerPhone,
-      sellerName,
-      item,
-      qty,
-      price,
-      deliveryAddress,
-      orderType,
-    } = req.body;
+function participant(order, user) {
+  return {
+    buyer: serializeId(order.buyer) === serializeId(user),
+    seller: serializeId(order.seller) === serializeId(user),
+  };
+}
 
-    const cleanBuyerPhone = normalizePhone(buyerPhone);
-    if (!cleanBuyerPhone) {
-      return res.status(400).json({ error: "Buyer phone number is required" });
-    }
-    if (!item || !qty || price == null) {
-      return res.status(400).json({ error: "Item, quantity, and price are required" });
-    }
+function requireParticipant(order, user) {
+  const access = participant(order, user);
+  if (!access.buyer && !access.seller) throw httpError(403, 'Not authorized to access this order', 'FORBIDDEN');
+  return access;
+}
 
-    const orderId = generateOrderId();
-    const cleanSellerPhone = normalizePhone(sellerPhone);
-
-    const initialTimeline = [
-      {
-        status: "Order Placed",
-        timestamp: new Date(),
-        note: "Order created and payment reserved in bank escrow.",
+router.post('/', asyncHandler(async (req, res) => {
+  const { listingId, deliveryAddress = '' } = req.body || {};
+  const orderType = req.body?.orderType || 'Local';
+  const quantity = Number(req.body?.quantity);
+  if (!['Local', 'Wholesale'].includes(orderType)) throw httpError(400, 'orderType must be Local or Wholesale', 'VALIDATION_ERROR');
+  if (!Number.isFinite(quantity) || quantity <= 0) throw httpError(400, 'Quantity must be greater than zero', 'VALIDATION_ERROR');
+  if (String(deliveryAddress).length > 500) throw httpError(400, 'Invalid deliveryAddress', 'VALIDATION_ERROR');
+  objectId(listingId);
+  const Model = MODELS[orderType];
+  const initial = await Model.findById(listingId).lean();
+  if (!initial) throw httpError(404, 'Referenced listing not found', 'NOT_FOUND');
+  const sellerId = serializeId(initial.owner || initial.farmerId);
+  if (!sellerId) throw httpError(409, 'Listing has no verified seller; run the legacy migration', 'INVALID_LISTING');
+  if (sellerId === serializeId(req.user)) throw httpError(409, 'You cannot purchase your own listing', 'SELF_PURCHASE');
+  if (!Number.isFinite(initial.unitPrice) && initial.source === 'whatsapp') throw httpError(409, 'The seller must confirm this legacy listing unit price before orders are enabled', 'PRICE_REVIEW_REQUIRED');
+  const unitPrice = Number(initial.unitPrice ?? initial.price);
+  if (!Number.isFinite(unitPrice) || unitPrice < 0 || !Number.isFinite(Number(initial.quantity))) {
+    throw httpError(409, 'Listing quantity or price requires migration', 'INVALID_LISTING');
+  }
+  if (initial.availability !== 'Available' || Number(initial.quantity) < quantity) {
+    throw httpError(409, 'Insufficient listing availability', 'INSUFFICIENT_AVAILABILITY');
+  }
+  const seller = await User.findById(sellerId).select('name phone').lean();
+  if (!seller) throw httpError(409, 'Listing seller no longer exists', 'INVALID_LISTING');
+  const stockFilter = {
+    _id: listingId,
+    availability: 'Available',
+    quantity: { $gte: quantity },
+    unitPrice,
+  };
+  if (initial.owner) stockFilter.owner = sellerId;
+  else stockFilter.farmerId = sellerId;
+  const reserved = await Model.findOneAndUpdate(
+    stockFilter,
+    [{
+      $set: {
+        quantity: { $subtract: ['$quantity', quantity] },
+        availability: {
+          $cond: [{ $lte: [{ $subtract: ['$quantity', quantity] }, 0] }, 'Sold Out', 'Available'],
+        },
+        updatedAt: '$$NOW',
       },
-    ];
+    }],
+    { returnDocument: 'after', updatePipeline: true },
+  );
+  if (!reserved) throw httpError(409, 'Insufficient listing availability', 'INSUFFICIENT_AVAILABILITY');
 
+  const totalAmount = money(Number(reserved.unitPrice ?? reserved.price) * quantity);
+  const unit = reserved.unit || (orderType === 'Wholesale' ? 'Quintal' : 'Kg');
+  const item = orderType === 'Wholesale' ? reserved.crop : reserved.item;
+  try {
     const order = await Order.create({
-      orderId,
-      buyerPhone: cleanBuyerPhone,
-      buyerName: buyerName || "Buyer",
-      sellerPhone: cleanSellerPhone,
-      sellerName: sellerName || "Seller",
-      item: String(item).trim(),
-      qty: String(qty).trim(),
-      price: Number(price),
-      deliveryAddress: String(deliveryAddress || "").trim(),
-      orderType: orderType === "Wholesale" ? "Wholesale" : "Local",
-      status: "Order Placed",
-      timeline: initialTimeline,
+      orderId: `ORD-${Date.now().toString(36).toUpperCase()}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
+      buyer: req.user._id,
+      seller: sellerId,
+      listing: reserved._id,
+      listingModel: MODEL_NAMES[orderType],
+      buyerPhone: req.user.phone || '',
+      buyerName: req.user.name,
+      sellerPhone: seller.phone || reserved.phone || '',
+      sellerName: seller.name || reserved.farmerName || 'Seller',
+      item,
+      quantity,
+      qty: `${quantity} ${unit}`,
+      unit,
+      unitPrice: Number(reserved.unitPrice ?? reserved.price),
+      totalAmount,
+      price: totalAmount,
+      deliveryAddress: String(deliveryAddress).trim(),
+      orderType,
+      status: 'Order Placed',
+      paymentLabel: PAYMENT_LABEL,
+      timeline: [{ status: 'Order Placed', note: PAYMENT_LABEL }],
     });
-
-    // Automated WhatsApp Order Confirmation Notification (asynchronous)
-    sendOrderConfirmation(order).catch((err) => {
-      console.warn("[Orders] WhatsApp order confirmation dispatch notice:", err.message);
-    });
-
-    res.status(201).json({ success: true, order });
-  } catch (err) {
-    console.error("Order creation error:", err);
-    res.status(500).json({ error: "Failed to place order: " + err.message });
-  }
-});
-
-/**
- * GET /api/orders or /orders
- * Fetch orders, optionally filtered by ?phone=XXXXXXXXXX
- */
-router.get(["/", "/orders"], async (req, res) => {
-  try {
-    const filter = {};
-    if (req.query.phone) {
-      const cleanPhone = normalizePhone(req.query.phone);
-      filter.$or = [{ buyerPhone: cleanPhone }, { sellerPhone: cleanPhone }];
+    return res.status(201).json({ success: true, order: serializeOrder(order) });
+  } catch (error) {
+    try {
+      await Model.updateOne({ _id: reserved._id }, [{
+        $set: {
+          quantity: { $add: ['$quantity', quantity] },
+          availability: 'Available',
+          updatedAt: '$$NOW',
+        },
+      }], { updatePipeline: true });
+    } catch (rollbackError) {
+      console.error('Order inventory rollback failed', rollbackError);
     }
-
-    const orders = await Order.find(filter)
-      .sort({ createdAt: -1 })
-      .lean();
-
-    res.json({ success: true, orders });
-  } catch (err) {
-    console.error("Fetch orders error:", err);
-    res.status(500).json({ error: "Failed to load orders", orders: [] });
+    throw error;
   }
-});
+}));
 
-/**
- * GET /api/orders/:id or /orders/:id
- * Fetch single order by orderId or _id
- */
-router.get(["/:id", "/orders/:id"], async (req, res) => {
-  try {
-    const { id } = req.params;
-    const order = await Order.findOne({
-      $or: [{ orderId: id }, { _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }],
-    });
+router.get('/', asyncHandler(async (req, res) => {
+  const { page, limit, skip } = pagination(req.query);
+  const own = [{ buyer: req.user._id }, { seller: req.user._id }];
+  const filter = { $or: own };
+  if (req.query.direction === 'purchases') filter.buyer = req.user._id;
+  if (req.query.direction === 'sales') filter.seller = req.user._id;
+  if (req.query.status) filter.status = req.query.status;
+  const [orders, total] = await Promise.all([
+    Order.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+    Order.countDocuments(filter),
+  ]);
+  res.json({ success: true, orders: orders.map(serializeOrder), pagination: paginationMeta(total, page, limit) });
+}));
 
-    if (!order) {
-      return res.status(404).json({ error: "Order not found" });
-    }
+router.get('/:id', asyncHandler(async (req, res) => {
+  const order = await findOrder(req.params.id);
+  requireParticipant(order, req.user);
+  res.json({ success: true, order: serializeOrder(order) });
+}));
 
-    res.json({ success: true, order });
-  } catch (err) {
-    console.error("Get order error:", err);
-    res.status(500).json({ error: "Failed to fetch order" });
+async function updateStatus(req, res) {
+  const order = await findOrder(req.params.id);
+  const access = requireParticipant(order, req.user);
+  const status = req.body?.status;
+  const note = String(req.body?.note || '').trim();
+  if (!TRANSITIONS[status] && !Object.hasOwn(TRANSITIONS, status)) {
+    throw httpError(400, 'Invalid order status', 'VALIDATION_ERROR');
   }
-});
-
-/**
- * PATCH /api/orders/:id/status or /orders/:id/status
- * Advance or update order status (Order Placed -> Dispatched -> In Transit -> Delivered)
- */
-router.patch(["/:id/status", "/orders/:id/status"], async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { status, note } = req.body;
-
-    const validStatuses = ["Order Placed", "Dispatched", "In Transit", "Delivered", "Cancelled"];
-    if (!validStatuses.includes(status)) {
-      return res.status(400).json({
-        error: `Invalid status. Must be one of: ${validStatuses.join(", ")}`,
-      });
-    }
-
-    const order = await Order.findOne({
-      $or: [{ orderId: id }, { _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }],
-    });
-
-    if (!order) {
-      return res.status(404).json({ error: "Order not found" });
-    }
-
-    order.status = status;
-    order.timeline.push({
-      status,
-      timestamp: new Date(),
-      note: note || `Order updated to ${status}`,
-    });
-
-    await order.save();
-
-    // Automated WhatsApp Order Status Update Notification (asynchronous)
-    sendOrderStatusUpdate(order, note).catch((err) => {
-      console.warn("[Orders] WhatsApp status update dispatch notice:", err.message);
-    });
-
-    res.json({ success: true, order });
-  } catch (err) {
-    console.error("Update order status error:", err);
-    res.status(500).json({ error: "Failed to update order status" });
+  if (note.length > 500) throw httpError(400, 'Status note is too long', 'VALIDATION_ERROR');
+  if (!access.seller && status !== 'Cancelled') {
+    throw httpError(403, 'Only the seller can advance order status', 'FORBIDDEN');
   }
-});
-
-/**
- * POST /api/orders/:id/notify or /orders/:id/notify
- * Manually trigger or re-send WhatsApp status notification
- */
-router.post(["/:id/notify", "/orders/:id/notify"], async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { note } = req.body || {};
-
-    const order = await Order.findOne({
-      $or: [{ orderId: id }, { _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }],
-    });
-
-    if (!order) {
-      return res.status(404).json({ error: "Order not found" });
-    }
-
-    const sent = await sendOrderStatusUpdate(order, note || `Status check: ${order.status}`);
-    res.json({ success: true, message: "WhatsApp notification dispatched", delivered: sent });
-  } catch (err) {
-    console.error("Order notify error:", err);
-    res.status(500).json({ error: "Failed to trigger notification: " + err.message });
+  if (!TRANSITIONS[order.status]?.includes(status)) {
+    throw httpError(409, `Cannot change ${order.status} to ${status}`, 'INVALID_STATUS_TRANSITION');
   }
-});
+  if (status === 'Cancelled' && !order.listing) {
+    throw httpError(409, 'Legacy order has no inventory reference to restore', 'INVENTORY_RESTORE_UNAVAILABLE');
+  }
+  const updated = await Order.findOneAndUpdate(
+    { _id: order._id, status: order.status },
+    { $set: { status }, $push: { timeline: { status, note: note || `Order updated to ${status}`, timestamp: new Date() } } },
+    { returnDocument: 'after', runValidators: true },
+  );
+  if (!updated) throw httpError(409, 'Order status changed concurrently; reload and retry', 'STATUS_CONFLICT');
+
+  if (status === 'Cancelled') {
+    const Model = MODELS[order.orderType] || Listing;
+    const restored = await Model.updateOne({ _id: order.listing }, [{
+      $set: {
+        quantity: { $add: [{ $ifNull: ['$quantity', 0] }, order.quantity] },
+        availability: 'Available',
+        updatedAt: '$$NOW',
+      },
+    }], { updatePipeline: true });
+    if (restored.modifiedCount !== 1) {
+      throw httpError(409, 'Order was cancelled but the referenced listing no longer exists', 'INVENTORY_RESTORE_UNAVAILABLE');
+    }
+  }
+  return res.json({ success: true, order: serializeOrder(updated) });
+}
+
+router.patch('/:id', asyncHandler(updateStatus));
+router.patch('/:id/status', asyncHandler(updateStatus));
 
 export default router;

@@ -923,6 +923,12 @@
     }
   };
 
+  // The modular application consumes the reviewed local dictionaries without
+  // starting the legacy observer, duplicate language handlers or AI fallback.
+  window.KrishiDictionary = DICTIONARY;
+  window.KrishiPhraseMap = PHRASE_MAP;
+  if (window.KRISHI_MODULAR_I18N) return;
+
   const TranslationManager = {
     currentLang: "en",
     inFlight: false,

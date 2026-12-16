@@ -2,11 +2,49 @@ import dotenv from "dotenv";
 
 dotenv.config();
 
-// Fixed model: gemini-3.6-flash only (no fallback model arrays)
-const FIXED_MODEL = "gemini-3.6-flash";
+export const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+const DEFAULT_TIMEOUT_MS = 8000;
+const DEFAULT_MAX_RETRIES = 2;
+const DEFAULT_RETRY_BASE_MS = 500;
+const MAX_KEY_ATTEMPTS = 10;
 
-const MAX_TRANSIENT_RETRIES = 2;
-const BASE_DELAY_MS = 500;
+function boundedInteger(value, fallback, minimum, maximum) {
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(maximum, Math.max(minimum, parsed));
+}
+
+function geminiError(message, code, properties = {}) {
+  const error = new Error(message);
+  error.code = code;
+  Object.assign(error, properties);
+  return error;
+}
+
+function notConfiguredError() {
+  return geminiError("Gemini is not configured on the server", "not_configured", {
+    configured: false,
+    status: 503,
+  });
+}
+
+export function getGeminiModel() {
+  return String(process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL)
+    .trim()
+    .replace(/^models\//, "");
+}
+
+function getTimeoutMs() {
+  return boundedInteger(process.env.GEMINI_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, 250, 60000);
+}
+
+function getMaxRetries() {
+  return boundedInteger(process.env.GEMINI_MAX_RETRIES, DEFAULT_MAX_RETRIES, 0, 3);
+}
+
+function getRetryBaseMs() {
+  return boundedInteger(process.env.GEMINI_RETRY_BASE_MS, DEFAULT_RETRY_BASE_MS, 1, 5000);
+}
 
 const EXTRACT_PROMPT = `You are an agricultural listing parser for KrishiSarthi. Extract produce listing details from the user's message (which may be in Hindi or English).
 Return ONLY valid JSON matching this exact schema (no markdown, no code blocks):
@@ -17,13 +55,9 @@ Return ONLY valid JSON matching this exact schema (no markdown, no code blocks):
   "location": "village, town, or district name"
 }
 If a field cannot be determined, use an empty string for strings and 0 for price.
-Do not include any text outside the JSON object.`;
+Never guess or fill in example values. Do not include any text outside the JSON object.`;
 
-/**
- * Collect and normalize all configured Gemini API keys from process.env
- * Supports GEMINI_API_KEY, GEMINI_API_KEY_1, GEMINI_API_KEY_2, GEMINI_API_KEY_3,
- * and comma-separated GEMINI_API_KEYS.
- */
+/** Collect server-side Gemini keys without exposing them to callers or clients. */
 export function getGeminiApiKeys() {
   const candidates = [
     process.env.GEMINI_API_KEY,
@@ -33,38 +67,42 @@ export function getGeminiApiKeys() {
     ...(process.env.GEMINI_API_KEYS ? process.env.GEMINI_API_KEYS.split(",") : []),
   ];
 
-  // Also include any dynamic GEMINI_API_KEY_* environment variables
-  for (const [key, val] of Object.entries(process.env)) {
-    if (key.startsWith("GEMINI_API_KEY_") && val) {
-      candidates.push(val);
-    }
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.startsWith("GEMINI_API_KEY_") && value) candidates.push(value);
   }
 
-  const validKeys = Array.from(
+  return Array.from(
     new Set(
       candidates
-        .map((k) => (k ? String(k).trim() : ""))
-        .filter((k) => k.length > 5)
+        .map((key) => (key ? String(key).trim() : ""))
+        .filter((key) => key.length > 5)
     )
   );
+}
 
-  return validKeys;
+export function isGeminiConfigured() {
+  return getGeminiApiKeys().length > 0;
+}
+
+/** Safe for public config/health responses: metadata only, never key material. */
+export function getGeminiConfigStatus() {
+  const keyCount = getGeminiApiKeys().length;
+  return {
+    configured: keyCount > 0,
+    model: getGeminiModel(),
+    keyCount,
+    timeoutMs: getTimeoutMs(),
+    maxTransientRetries: getMaxRetries(),
+  };
 }
 
 let activeKeyIndex = 0;
 
-/**
- * Returns the currently active API key
- */
 export function getActiveApiKey() {
   const keys = getGeminiApiKeys();
-  if (!keys.length) return null;
-  return keys[activeKeyIndex % keys.length];
+  return keys.length ? keys[activeKeyIndex % keys.length] : null;
 }
 
-/**
- * Rotates the active API key to the next available key
- */
 export function rotateToNextApiKey(reason = "rate limit or quota") {
   const keys = getGeminiApiKeys();
   if (keys.length <= 1) return activeKeyIndex;
@@ -81,167 +119,146 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function isQuotaOrRateLimit(status, errText = "") {
+function isQuotaOrRateLimit(status, errorText = "") {
   return (
     status === 429 ||
-    (status === 403 && /quota|limit|exhaust/i.test(errText)) ||
-    /resource_exhausted|quota|rate_limit|rate limit|too many requests|over quota|exceeded your current quota/i.test(
-      errText
-    )
+    (status === 403 && /quota|limit|exhaust/i.test(errorText)) ||
+    /resource_exhausted|quota|rate_limit|rate limit|too many requests|over quota|exceeded your current quota/i.test(errorText)
   );
 }
 
-function isRetryableTransientStatus(status, errText = "") {
+function isRetryableTransientStatus(status, errorText = "") {
   return (
-    status === 500 ||
-    status === 502 ||
-    status === 503 ||
-    status === 504 ||
-    /high demand|overloaded|unavailable|try again|econnreset|etimedout/i.test(errText)
+    [500, 502, 503, 504].includes(status) ||
+    /high demand|overloaded|unavailable|try again|econnreset|etimedout/i.test(errorText)
   );
 }
 
-/**
- * Low-level call to Gemini API using fixed model gemini-3.6-flash and active API key.
- */
+/** Make one bounded Gemini REST request. Provider error bodies are not returned to clients. */
 export async function generateOnce(model, payload, apiKey) {
   const keyToUse = apiKey || getActiveApiKey();
-  if (!keyToUse) {
-    throw new Error("No Gemini API key configured in process.env");
+  if (!keyToUse) throw notConfiguredError();
+
+  const modelToUse = String(model || getGeminiModel()).trim().replace(/^models\//, "");
+  if (!/^[a-zA-Z0-9._-]+$/.test(modelToUse)) {
+    throw geminiError("GEMINI_MODEL is invalid", "invalid_model", { status: 500 });
   }
 
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${keyToUse}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(8000),
+  let response;
+  try {
+    response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelToUse)}:generateContent`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": keyToUse,
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(getTimeoutMs()),
+      }
+    );
+  } catch (cause) {
+    const timedOut = cause?.name === "TimeoutError" || cause?.name === "AbortError";
+    throw geminiError(
+      timedOut ? "Gemini request timed out" : "Could not reach Gemini",
+      timedOut ? "timeout" : "network_error",
+      { status: timedOut ? 504 : 502, isTransient: true, cause }
+    );
+  }
+
+  if (!response.ok) {
+    let errorText = "";
+    try {
+      errorText = await response.text();
+    } catch {
+      // The status code is sufficient for an honest provider error.
     }
-  );
 
-  if (!res.ok) {
-    const errText = await res.text();
-    const isQuota = isQuotaOrRateLimit(res.status, errText);
-    const isTransient = isRetryableTransientStatus(res.status, errText);
+    const isQuota = isQuotaOrRateLimit(response.status, errorText);
+    const isTransient = isRetryableTransientStatus(response.status, errorText);
+    const isNotFound = response.status === 404;
+    const code = isNotFound
+      ? "model_not_found"
+      : isQuota
+        ? "quota_exhausted"
+        : isTransient
+          ? "provider_unavailable"
+          : "provider_error";
 
-    // Clean error without triggering noisy 404 NOT_FOUND logging
-    const errorMsg =
-      res.status === 404
-        ? "Model endpoint unavailable"
-        : `Gemini API error ${res.status}: ${errText}`;
-    const error = new Error(errorMsg);
-    error.status = res.status;
-    error.isNotFound = res.status === 404;
-    error.isQuota = isQuota;
-    error.isTransient = isTransient;
-    error.rawErrorText = errText;
-    throw error;
+    throw geminiError(
+      isNotFound
+        ? `Gemini model ${modelToUse} is unavailable`
+        : `Gemini provider returned HTTP ${response.status}`,
+      code,
+      {
+        status: response.status,
+        isNotFound,
+        isQuota,
+        isTransient,
+      }
+    );
   }
 
-  const data = await res.json();
-  return data?.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
-}
-
-function getMockAiFallback(payload) {
-  const userText = payload?.contents?.[0]?.parts?.[0]?.text || "";
-  // Check if translation request
-  if (/Translate each numbered string/i.test(userText)) {
-    const lines = userText.split("\n").filter((l) => /^\d+\.\s/.test(l));
-    const translations = lines.map((l) => l.replace(/^\d+\.\s*/, ""));
-    return JSON.stringify({ translations });
-  }
-  // Check if listing extraction
-  if (/agricultural listing parser/i.test(userText)) {
-    return JSON.stringify({
-      item: "Farm Produce",
-      qty: "50 Quintal",
-      price: 2200,
-      location: "Mandi Hub",
+  let data;
+  try {
+    data = await response.json();
+  } catch (cause) {
+    throw geminiError("Gemini returned an invalid response", "invalid_provider_response", {
+      status: 502,
+      cause,
     });
   }
-  // Conversational agricultural advice
-  return "Namaste! For optimal crop yield, ensure balanced NPK fertilizer application, check irrigation timings, and monitor for early pest emergence. You can also pool freight with nearby farmers in KrishiSarthi to save up to 30% on transport.";
+
+  const parts = data?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return "";
+  return parts.map((part) => (typeof part?.text === "string" ? part.text : "")).join("");
 }
 
-/**
- * High-level Gemini caller fixed strictly to "gemini-3.6-flash" with multi-API key rotation.
- * If any key hits HTTP 429 or quota limit, it immediately rotates to the next API key
- * from process.env (GEMINI_API_KEY, GEMINI_API_KEY_1, GEMINI_API_KEY_2, etc.) while keeping
- * the model fixed as "gemini-3.6-flash".
- */
+/** Call Gemini with bounded transient retries and server-key rotation. Never fabricate a reply. */
 export async function callGemini(payload) {
   const keys = getGeminiApiKeys();
-  if (!keys.length) {
-    return getMockAiFallback(payload);
-  }
+  if (!keys.length) throw notConfiguredError();
 
-  let lastError = null;
-  let keyAttempts = 0;
-  const maxKeyAttempts = keys.length;
+  const configuredKeyAttempts = boundedInteger(
+    process.env.GEMINI_MAX_KEY_ATTEMPTS,
+    keys.length,
+    1,
+    MAX_KEY_ATTEMPTS
+  );
+  const keyAttempts = Math.min(keys.length, configuredKeyAttempts);
+  const maxRetries = getMaxRetries();
+  let lastError;
 
-  while (keyAttempts < maxKeyAttempts) {
+  for (let keyAttempt = 0; keyAttempt < keyAttempts; keyAttempt += 1) {
     const currentKey = keys[activeKeyIndex % keys.length];
 
-    try {
-      const text = await generateOnce(FIXED_MODEL, payload, currentKey);
-      return text;
-    } catch (err) {
-      lastError = err;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      try {
+        return await generateOnce(getGeminiModel(), payload, currentKey);
+      } catch (error) {
+        lastError = error;
 
-      // Requirement 4: Stop throwing 404 NOT_FOUND logs
-      if (err.status === 404 || err.isNotFound) {
-        return getMockAiFallback(payload);
-      }
-
-      // Requirement 3: On HTTP 429 or quota limit, rotate ONLY the API keys keeping model fixed
-      if (err.isQuota) {
-        console.warn(
-          `[Gemini] Key #${activeKeyIndex % keys.length} hit 429/Quota limit on ${FIXED_MODEL}. Switching to next key...`
-        );
-        rotateToNextApiKey("HTTP 429 / Quota Exceeded");
-        keyAttempts++;
-        continue;
-      }
-
-      // Handle transient 5xx / connection drops with exponential backoff
-      if (err.isTransient) {
-        let transientSucceeded = false;
-        for (let retry = 0; retry < MAX_TRANSIENT_RETRIES; retry++) {
-          const delay = BASE_DELAY_MS * 2 ** retry;
-          await sleep(delay);
-          try {
-            const retryText = await generateOnce(FIXED_MODEL, payload, currentKey);
-            transientSucceeded = true;
-            return retryText;
-          } catch (retryErr) {
-            lastError = retryErr;
-            if (retryErr.status === 404 || retryErr.isNotFound) {
-              return getMockAiFallback(payload);
-            }
-            if (retryErr.isQuota) {
-              console.warn(
-                `[Gemini] Key #${activeKeyIndex % keys.length} hit 429 during retry on ${FIXED_MODEL}. Rotating key...`
-              );
-              rotateToNextApiKey("HTTP 429 during retry");
-              break;
-            }
-          }
+        // Model and request errors are not fixed by retrying or changing credentials.
+        if (error.isNotFound || error.code === "invalid_model" || [400, 404, 422].includes(error.status)) {
+          throw error;
         }
-        if (transientSucceeded) return;
-      }
 
-      // Rotate to next key on other non-404 errors
-      rotateToNextApiKey(`API error: ${err.message}`);
-      keyAttempts++;
+        if (error.isQuota) break;
+        if (error.isTransient && attempt < maxRetries) {
+          await sleep(getRetryBaseMs() * 2 ** attempt);
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (keyAttempt < keyAttempts - 1) {
+      rotateToNextApiKey(lastError?.isQuota ? "quota exhausted" : "provider request failed");
     }
   }
 
-  // Gracefully return fallback without throwing 404 NOT_FOUND logs
-  if (lastError && lastError.status !== 404 && !lastError.isNotFound) {
-    console.error(`[Gemini] All keys exhausted on ${FIXED_MODEL}:`, lastError.message);
-  }
-  return getMockAiFallback(payload);
+  throw lastError || geminiError("Gemini request failed", "provider_error", { status: 502 });
 }
 
 const LANGUAGE_NAMES = {
@@ -258,87 +275,64 @@ const LANGUAGE_NAMES = {
 };
 
 export async function chatWithAssistant(message, language = "en") {
-  try {
-    const langKey = String(language || "en").toLowerCase();
-    const languageLabel = LANGUAGE_NAMES[langKey] || "English";
-    return await callGemini({
-      contents: [
-        {
-          parts: [
-            {
-              text: `You are KrishiSarthi, an empathetic and highly knowledgeable agricultural AI assistant for Indian farmers.
-Reply in ${languageLabel}. Keep answers practical, actionable, and concise (2 to 4 spoken sentences) covering crop care, pest management, mandi prices, freight pooling, and produce listings.
-Do not use markdown formatting like asterisks or bullet hashes.
+  const langKey = String(language || "en").toLowerCase();
+  const languageLabel = LANGUAGE_NAMES[langKey] || "English";
+  return callGemini({
+    contents: [
+      {
+        parts: [
+          {
+            text: `You are KrishiSarthi, an agricultural assistant for Indian farmers.
+Reply in ${languageLabel}. Keep general crop-care and pest-management guidance practical, concise, and within 2 to 4 spoken sentences.
+Do not invent or claim access to current mandi prices, produce listings, buyer demands, orders, vehicles, routes, availability, or delivery status. If asked for application or live data that is not supplied, say that you cannot verify it and direct the farmer to the relevant KrishiSarthi section.
+Do not use markdown formatting.
 
 Farmer Query: ${message}`,
-            },
-          ],
-        },
-      ],
-    });
-  } catch (err) {
-    if (err?.status !== 404 && !err?.isNotFound) {
-      console.error("[Gemini] chatWithAssistant failed:", err.message);
-    }
-    throw err;
-  }
+          },
+        ],
+      },
+    ],
+  });
 }
 
 export async function extractListingFromText(message) {
-  try {
-    return await callGemini({
-      contents: [
-        {
-          parts: [
-            {
-              text: `${EXTRACT_PROMPT}\n\nFarmer message: "${message}"`,
-            },
-          ],
-        },
-      ],
-    });
-  } catch (err) {
-    if (err?.status !== 404 && !err?.isNotFound) {
-      console.error("[Gemini] extractListingFromText failed:", err.message);
-    }
-    throw err;
-  }
+  return callGemini({
+    contents: [
+      {
+        parts: [
+          {
+            text: `${EXTRACT_PROMPT}\n\nFarmer message: "${message}"`,
+          },
+        ],
+      },
+    ],
+  });
 }
 
 export async function transcribeAudio(audioBuffer, mimeType = "audio/ogg") {
-  try {
-    if (!audioBuffer || audioBuffer.length === 0) {
-      return "";
-    }
+  if (!audioBuffer || audioBuffer.length === 0) return "";
 
-    const base64Data = Buffer.isBuffer(audioBuffer)
-      ? audioBuffer.toString("base64")
-      : Buffer.from(audioBuffer).toString("base64");
+  const base64Data = Buffer.isBuffer(audioBuffer)
+    ? audioBuffer.toString("base64")
+    : Buffer.from(audioBuffer).toString("base64");
 
-    const payload = {
-      contents: [
-        {
-          parts: [
-            {
-              inlineData: {
-                mimeType: mimeType || "audio/ogg",
-                data: base64Data,
-              },
+  const transcription = await callGemini({
+    contents: [
+      {
+        parts: [
+          {
+            inlineData: {
+              mimeType: mimeType || "audio/ogg",
+              data: base64Data,
             },
-            {
-              text: "Listen carefully to this farmer's voice note. Transcribe the spoken words accurately in English or Hindi. If they are describing agricultural produce to sell (crop name, quantity, price, location) or asking a farming question, transcribe all spoken words verbatim.",
-            },
-          ],
-        },
-      ],
-    };
+          },
+          {
+            text: "Transcribe this farmer's voice note verbatim in the spoken language. Do not add a summary, answer, translation, or any words that were not spoken.",
+          },
+        ],
+      },
+    ],
+  });
 
-    const transcription = await callGemini(payload);
-    return transcription.trim();
-  } catch (err) {
-    if (err?.status !== 404 && !err?.isNotFound) {
-      console.error("[Gemini] transcribeAudio failed:", err.message);
-    }
-    throw err;
-  }
+  return String(transcription || "").trim();
 }

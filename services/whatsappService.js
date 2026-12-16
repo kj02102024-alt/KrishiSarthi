@@ -2,243 +2,362 @@ import dotenv from "dotenv";
 
 dotenv.config();
 
-const WHATSAPP_TOKEN = process.env.WHATSAPP_TOKEN;
-const PHONE_NUMBER_ID = process.env.WHATSAPP_PHONE_NUMBER_ID;
-const API_BASE = "https://graph.facebook.com/v20.0";
+const DEFAULT_API_VERSION = "v20.0";
+const DEFAULT_TIMEOUT_MS = 8000;
+const DEFAULT_MAX_RETRIES = 1;
+const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
 
-/**
- * Format any mobile number into WhatsApp E.164 compliant recipient string (digits only).
- * Defaults to +91 (India) if 10 digits are provided.
- */
+function boundedInteger(value, fallback, minimum, maximum) {
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(maximum, Math.max(minimum, parsed));
+}
+
+function getToken() {
+  return String(process.env.WHATSAPP_TOKEN || "").trim();
+}
+
+function getPhoneNumberId() {
+  return String(process.env.WHATSAPP_PHONE_NUMBER_ID || "").trim();
+}
+
+function getApiVersion() {
+  const version = String(process.env.WHATSAPP_API_VERSION || DEFAULT_API_VERSION).trim();
+  return /^v\d+\.\d+$/.test(version) ? version : DEFAULT_API_VERSION;
+}
+
+function getApiBase() {
+  return `https://graph.facebook.com/${getApiVersion()}`;
+}
+
+function getTimeoutMs() {
+  return boundedInteger(process.env.WHATSAPP_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, 250, 60000);
+}
+
+function getMaxRetries() {
+  return boundedInteger(process.env.WHATSAPP_MAX_RETRIES, DEFAULT_MAX_RETRIES, 0, 2);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function isWhatsAppConfigured() {
+  return Boolean(getToken() && getPhoneNumberId());
+}
+
+/** Safe for public config/health responses; contains no tokens or phone-number IDs. */
+export function getWhatsAppConfigStatus() {
+  const tokenConfigured = Boolean(getToken());
+  const phoneNumberIdConfigured = Boolean(getPhoneNumberId());
+  return {
+    configured: tokenConfigured && phoneNumberIdConfigured,
+    sendingConfigured: tokenConfigured && phoneNumberIdConfigured,
+    mediaDownloadConfigured: tokenConfigured,
+    accessTokenConfigured: tokenConfigured,
+    phoneNumberIdConfigured,
+    verifyTokenConfigured: Boolean(String(process.env.WHATSAPP_VERIFY_TOKEN || "").trim()),
+    appSecretConfigured: Boolean(String(process.env.WHATSAPP_APP_SECRET || "").trim()),
+    apiVersion: getApiVersion(),
+    timeoutMs: getTimeoutMs(),
+    maxRetries: getMaxRetries(),
+  };
+}
+
+function integrationError(message, code, status) {
+  const error = new Error(message);
+  error.code = code;
+  error.status = status;
+  return error;
+}
+
+function result(status, configured, properties = {}) {
+  const accepted = status === "accepted";
+  return {
+    success: accepted,
+    status,
+    configured,
+    accepted,
+    delivered: false,
+    ...properties,
+  };
+}
+
+/** Format an Indian or international WhatsApp recipient as digits only. */
 export function formatWhatsAppRecipient(rawPhone) {
   if (!rawPhone) return "";
   let digits = String(rawPhone).replace(/\D/g, "");
   if (!digits) return "";
-
-  // If 10 digits (standard Indian mobile number), prepend 91
-  if (digits.length === 10) {
-    digits = "91" + digits;
-  }
-  // If starts with 0 and followed by 10 digits, replace leading 0 with 91
-  if (digits.length === 11 && digits.startsWith("0")) {
-    digits = "91" + digits.slice(1);
-  }
-
+  if (digits.length === 10) digits = `91${digits}`;
+  if (digits.length === 11 && digits.startsWith("0")) digits = `91${digits.slice(1)}`;
   return digits;
 }
 
+async function fetchWithRetry(url, options = {}) {
+  const attempts = getMaxRetries() + 1;
+  let lastError;
+
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      const response = await fetch(url, {
+        ...options,
+        signal: AbortSignal.timeout(getTimeoutMs()),
+      });
+      if (RETRYABLE_STATUSES.has(response.status) && attempt < attempts - 1) {
+        await sleep(250 * 2 ** attempt);
+        continue;
+      }
+      return response;
+    } catch (cause) {
+      const timedOut = cause?.name === "TimeoutError" || cause?.name === "AbortError";
+      lastError = integrationError(
+        timedOut ? "WhatsApp provider request timed out" : "Could not reach WhatsApp provider",
+        timedOut ? "timeout" : "network_error",
+        timedOut ? 504 : 502
+      );
+      lastError.cause = cause;
+      if (attempt < attempts - 1) await sleep(250 * 2 ** attempt);
+    }
+  }
+
+  throw lastError || integrationError("WhatsApp provider request failed", "provider_error", 502);
+}
+
 export async function downloadMedia(mediaId) {
-  if (!WHATSAPP_TOKEN) {
-    throw new Error("WHATSAPP_TOKEN is not configured.");
+  const token = getToken();
+  if (!token) {
+    throw integrationError("WhatsApp media download is not configured", "not_configured", 503);
+  }
+  if (!mediaId) throw integrationError("A media ID is required", "invalid_media", 400);
+
+  const metadataResponse = await fetchWithRetry(
+    `${getApiBase()}/${encodeURIComponent(String(mediaId))}`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (!metadataResponse.ok) {
+    throw integrationError(
+      `WhatsApp media metadata request failed with HTTP ${metadataResponse.status}`,
+      "provider_error",
+      502
+    );
   }
 
-  // Step 1: Fetch media metadata
-  const metaRes = await fetch(`${API_BASE}/${mediaId}`, {
-    headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` },
-  });
-
-  if (!metaRes.ok) {
-    throw new Error(`Failed to fetch media metadata: ${metaRes.status}`);
+  let metadata;
+  try {
+    metadata = await metadataResponse.json();
+  } catch (cause) {
+    throw integrationError("WhatsApp media metadata was invalid", "invalid_provider_response", 502);
   }
 
-  const meta = await metaRes.json();
-  const downloadUrl = meta.url;
-  const mimeType = meta.mime_type || "audio/ogg";
+  let downloadUrl;
+  try {
+    downloadUrl = new URL(metadata.url);
+    if (downloadUrl.protocol !== "https:") throw new Error("Unsupported protocol");
+  } catch {
+    throw integrationError("WhatsApp returned no valid media URL", "invalid_provider_response", 502);
+  }
 
-  // Step 2: Download actual audio/media file
-  const fileRes = await fetch(downloadUrl, {
+  const fileResponse = await fetchWithRetry(downloadUrl, {
     headers: {
-      Authorization: `Bearer ${WHATSAPP_TOKEN}`,
-      "User-Agent": "curl/7.64.1", // Meta Cloud API requires standard user agent
+      Authorization: `Bearer ${token}`,
+      "User-Agent": "curl/7.64.1",
     },
   });
-
-  if (!fileRes.ok) {
-    throw new Error(`Failed to download media file: ${fileRes.status}`);
+  if (!fileResponse.ok) {
+    throw integrationError(
+      `WhatsApp media download failed with HTTP ${fileResponse.status}`,
+      "provider_error",
+      502
+    );
   }
 
-  const arrayBuffer = await fileRes.arrayBuffer();
-  const buffer = Buffer.from(arrayBuffer);
-
-  return { buffer, mimeType };
+  const buffer = Buffer.from(await fileResponse.arrayBuffer());
+  return { buffer, mimeType: metadata.mime_type || "audio/ogg" };
 }
 
 /**
- * Sends a WhatsApp text message to an individual phone number via Meta Cloud API.
+ * Send text through Meta Cloud API. A 2xx response means accepted by Meta only;
+ * delivery requires a later status webhook and is never inferred here.
  */
 export async function sendTextMessage(to, body) {
+  if (!isWhatsAppConfigured()) {
+    return result("not_configured", false, {
+      error: "WhatsApp Cloud API is not configured",
+    });
+  }
+
   const recipient = formatWhatsAppRecipient(to);
   if (!recipient) {
-    console.warn("[WhatsApp] Cannot send message: Missing or invalid phone number.");
-    return false;
+    return result("invalid_recipient", true, { error: "A valid recipient is required" });
+  }
+  if (typeof body !== "string" || !body.trim()) {
+    return result("invalid_message", true, { error: "Message text is required" });
   }
 
-  if (!WHATSAPP_TOKEN || !PHONE_NUMBER_ID) {
-    console.warn(
-      `[WhatsApp] Message to ${recipient} simulated (WHATSAPP_TOKEN or PHONE_NUMBER_ID not set):\n"${body}"`
-    );
-    return true;
-  }
-
+  let response;
   try {
-    const res = await fetch(`${API_BASE}/${PHONE_NUMBER_ID}/messages`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${WHATSAPP_TOKEN}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        messaging_product: "whatsapp",
-        recipient_type: "individual",
-        to: recipient,
-        type: "text",
-        text: { body },
-      }),
+    response = await fetchWithRetry(
+      `${getApiBase()}/${encodeURIComponent(getPhoneNumberId())}/messages`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${getToken()}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          messaging_product: "whatsapp",
+          recipient_type: "individual",
+          to: recipient,
+          type: "text",
+          text: { body },
+        }),
+      }
+    );
+  } catch (error) {
+    return result(error.code === "timeout" ? "timeout" : "network_error", true, {
+      error: error.message,
     });
-
-    const data = await res.json();
-    if (!res.ok) {
-      console.error(
-        `[WhatsApp] Send error (${res.status}) to ${recipient}:`,
-        JSON.stringify(data)
-      );
-      return false;
-    }
-
-    console.log(`[WhatsApp] Message successfully sent to ${recipient} (id: ${data.messages?.[0]?.id || "ok"})`);
-    return true;
-  } catch (err) {
-    console.error(`[WhatsApp] Network error sending message to ${recipient}:`, err.message);
-    return false;
   }
+
+  let data = {};
+  try {
+    data = await response.json();
+  } catch {
+    // A 2xx without JSON is still provider acceptance, but has no message ID.
+  }
+
+  if (!response.ok) {
+    return result("provider_error", true, {
+      error: `WhatsApp provider returned HTTP ${response.status}`,
+      providerStatus: response.status,
+    });
+  }
+
+  return result("accepted", true, {
+    messageId: data?.messages?.[0]?.id || null,
+    providerStatus: response.status,
+  });
 }
 
-/**
- * Trigger automated WhatsApp Order Confirmation to buyer and seller
- */
+function summarizeNotifications(results) {
+  if (!results.length) return result("invalid_recipient", isWhatsAppConfigured());
+  const accepted = results.every((entry) => entry.status === "accepted");
+  return result(accepted ? "accepted" : "partial_failure", isWhatsAppConfigured(), {
+    success: accepted,
+    results,
+  });
+}
+
 export async function sendOrderConfirmation(order) {
-  if (!order) return;
+  if (!order) return result("invalid_order", isWhatsAppConfigured());
 
   const appBaseUrl = process.env.APP_URL || "https://krishisarthi.org";
   const trackingLink = `${appBaseUrl}/#sec-orders`;
-
-  const buyerText =
-`🌱 *KrishiSarthi Order Confirmation*
+  const buyerText = `🌱 *KrishiSarthi Order Confirmation*
 
 Hello ${order.buyerName || "Farmer"},
-Your order has been placed successfully!
+Your order has been placed.
 
 📦 *Order ID:* ${order.orderId}
 🌾 *Produce:* ${order.item}
 ⚖️ *Quantity:* ${order.qty}
-💰 *Total Amount:* ₹${order.price}
-🔒 *Escrow Status:* Payment reserved safely in bank escrow.
-📍 *Delivery Destination:* ${order.deliveryAddress || "As per agreement"}
+💰 *Recorded Amount:* ₹${order.price}
+📍 *Delivery Destination:* ${order.deliveryAddress || "As agreed by buyer and seller"}
 
-🚚 *Live Tracking:*
-${trackingLink}
+Payment is arranged directly between buyer and seller; KrishiSarthi does not process it.
+Open Orders: ${trackingLink}`;
 
-Thank you for choosing KrishiSarthi Direct Farm Trade!`;
+  const results = [];
+  if (order.buyerPhone) results.push(await sendTextMessage(order.buyerPhone, buyerText));
 
-  if (order.buyerPhone) {
-    await sendTextMessage(order.buyerPhone, buyerText);
-  }
-
-  // Also notify seller if a seller phone number is available
   if (order.sellerPhone && order.sellerPhone !== order.buyerPhone) {
-    const sellerText =
-`🔔 *New Produce Order Received!*
+    const sellerText = `🔔 *New Produce Order Received*
 
 Hello ${order.sellerName || "Farmer"},
-A buyer has reserved produce from your listing on KrishiSarthi.
+A buyer has placed an order from your listing on KrishiSarthi.
 
 📦 *Order ID:* ${order.orderId}
 🌾 *Produce:* ${order.item} (${order.qty})
-💰 *Escrow Payment:* ₹${order.price} (Secured)
+💰 *Recorded Amount:* ₹${order.price}
 👤 *Buyer:* ${order.buyerName || "Buyer"} (+91 ${order.buyerPhone})
 
-Please prepare the produce for dispatch. Escrow payout will be credited to your bank account upon delivery.`;
-
-    await sendTextMessage(order.sellerPhone, sellerText);
+Please prepare the produce only after confirming the order and payment terms directly with the buyer.`;
+    results.push(await sendTextMessage(order.sellerPhone, sellerText));
   }
+
+  return summarizeNotifications(results);
 }
 
-/**
- * Trigger automated WhatsApp Order Status Update to buyer
- */
 export async function sendOrderStatusUpdate(order, note = "") {
-  if (!order || !order.buyerPhone) return;
+  if (!order) return result("invalid_order", isWhatsAppConfigured());
+  if (!order.buyerPhone) return result("invalid_recipient", isWhatsAppConfigured());
 
   const statusIcons = {
     "Order Placed": "📝",
-    "Dispatched": "🚚",
+    Dispatched: "🚚",
     "In Transit": "🛣️",
-    "Delivered": "✅",
-    "Cancelled": "❌",
+    Delivered: "✅",
+    Cancelled: "❌",
   };
-
   const icon = statusIcons[order.status] || "📦";
   const statusNote = note ? `\n📝 *Update Note:* ${note}` : "";
+  const statusText = String(order.status || "Updated").toUpperCase();
+  const closing = order.status === "Delivered"
+    ? "This order has been marked Delivered in KrishiSarthi."
+    : "Open Orders in KrishiSarthi to view the recorded status history.";
 
-  const text =
-`${icon} *KrishiSarthi Order Status Update*
+  const text = `${icon} *KrishiSarthi Order Status Update*
 
 Order *${order.orderId}* is now:
-👉 *${order.status.toUpperCase()}*
+👉 *${statusText}*
 
 🌾 *Item:* ${order.item} (${order.qty})
-💰 *Amount:* ₹${order.price}${statusNote}
+💰 *Recorded Amount:* ₹${order.price}${statusNote}
 
-${order.status === "Delivered"
-  ? "🎉 Produce delivered! Bank escrow payout has been released to the producer. Thank you!"
-  : "🚚 Your shipment is progressing on schedule. Track updates anytime on KrishiSarthi."}`;
+${closing}`;
 
-  await sendTextMessage(order.buyerPhone, text);
+  return sendTextMessage(order.buyerPhone, text);
 }
 
-/**
- * Trigger automated WhatsApp alert when a Wholesale Farmer Pool is formed
- */
 export async function sendPoolCreatedAlert(pool) {
-  if (!pool) return;
+  if (!pool) return result("invalid_pool", isWhatsAppConfigured());
+  if (!pool.hostFarmerPhone) return result("invalid_recipient", isWhatsAppConfigured());
 
-  const text =
-`🌾 *KrishiSarthi Wholesale Farmer Pool Formed!*
+  const savings = pool.estimatedSavings
+    ? `\n💰 *Recorded Savings Estimate:* ${pool.estimatedSavings}`
+    : "";
+  const text = `🌾 *KrishiSarthi Wholesale Farmer Pool*
 
-Congratulations ${pool.hostFarmerName || "Farmer"},
-Your wholesale logistics freight pool is now active!
+Hello ${pool.hostFarmerName || "Farmer"},
+A wholesale logistics freight pool has been created.
 
 📋 *Pool ID:* ${pool.poolId}
 🌱 *Crop:* ${pool.cropType}
-⚖️ *Total Combined Load:* ${pool.totalQuantity} Quintals
-🎯 *Target Mandi:* ${pool.targetMarket}
-💰 *Estimated Freight Savings:* ${pool.estimatedSavings || "~25-30%"}
+⚖️ *Recorded Combined Load:* ${pool.totalQuantity} Quintals
+🎯 *Target Mandi:* ${pool.targetMarket}${savings}
 
-🤝 Nearby farmers have been coordinated. We will notify you once carrier space is dispatched.`;
+Open KrishiSarthi to review the pool and any confirmed carrier details.`;
 
-  if (pool.hostFarmerPhone) {
-    await sendTextMessage(pool.hostFarmerPhone, text);
-  }
+  return sendTextMessage(pool.hostFarmerPhone, text);
 }
 
-/**
- * Trigger automated WhatsApp invite alert to a nearby farmer joined into a pool
- */
 export async function sendPoolInviteAlert(pool, farmerPhone, farmerName = "Farmer") {
-  if (!farmerPhone) return;
+  if (!pool) return result("invalid_pool", isWhatsAppConfigured());
+  if (!farmerPhone) return result("invalid_recipient", isWhatsAppConfigured());
 
-  const text =
-`🤝 *KrishiSarthi Wholesale Freight Pool Invitation*
+  const savings = pool.estimatedSavings
+    ? `\n💰 *Recorded Savings Estimate:* ${pool.estimatedSavings}`
+    : "";
+  const text = `🤝 *KrishiSarthi Wholesale Freight Pool Invitation*
 
 Hello ${farmerName},
-You have been invited by ${pool.hostFarmerName || "a nearby producer"} to join a shared wholesale logistics batch!
+You have been invited by ${pool.hostFarmerName || "a producer"} to join a shared wholesale logistics pool.
 
 📋 *Pool ID:* ${pool.poolId}
 🌾 *Produce:* ${pool.cropType}
-🎯 *Destination Mandi:* ${pool.targetMarket}
-💰 *Freight Savings:* Save ${pool.estimatedSavings || "up to 30%"} by pooling truck transit.
+🎯 *Destination Mandi:* ${pool.targetMarket}${savings}
 
-Log in to KrishiSarthi to view freight timings and confirm dispatch.`;
+Log in to KrishiSarthi to review the pool. Carrier and dispatch details are confirmed only when shown in a saved booking.`;
 
-  await sendTextMessage(farmerPhone, text);
+  return sendTextMessage(farmerPhone, text);
 }

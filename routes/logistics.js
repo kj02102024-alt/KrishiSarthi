@@ -1,211 +1,214 @@
-import { Router } from "express";
-import LogisticsBooking from "../models/LogisticsBooking.js";
+import crypto from 'node:crypto';
+import { Router } from 'express';
+import LogisticsBatch from '../models/LogisticsBatch.js';
+import LogisticsParticipant from '../models/LogisticsParticipant.js';
+import { requireDatabase } from '../middleware/database.js';
+import { asyncHandler, escapeRegExp, httpError, objectId, pagination, paginationMeta } from '../utils/http.js';
+import { serializeBatch, serializeParticipant } from '../utils/logistics.js';
+import { ownResource, serializeId } from '../utils/serializers.js';
 
 const router = Router();
+router.use(requireDatabase, (req, res, next) => req.app.locals.auth.requireAuth(req, res, next));
+const requireRole = (...roles) => (req, res, next) => req.app.locals.auth.requireRole(...roles)(req, res, next);
+const TRANSITIONS = {
+  Scheduled: ['Loading Cargo', 'Cancelled'],
+  'Loading Cargo': ['In Transit', 'Cancelled'],
+  'In Transit': ['Delivered'],
+  Delivered: [],
+  Cancelled: [],
+};
 
-function normalizePhone(raw) {
-  return String(raw || "").replace(/\D/g, "").slice(-10);
+function text(value, field, required = true, max = 160) {
+  const result = String(value || '').trim();
+  if ((required && !result) || result.length > max) throw httpError(400, `Invalid ${field}`, 'VALIDATION_ERROR');
+  return result;
 }
 
-function generateBookingId() {
-  const timeHex = Date.now().toString(36).toUpperCase();
-  const randNum = Math.floor(1000 + Math.random() * 9000);
-  return `LOG-${timeHex}-${randNum}`;
+function positive(value, field, allowZero = false) {
+  const result = Number(value);
+  if (!Number.isFinite(result) || (allowZero ? result < 0 : result <= 0)) {
+    throw httpError(400, `Invalid ${field}`, 'VALIDATION_ERROR');
+  }
+  return result;
 }
 
-// In-memory / default routes cache for fast response and fallback
-let inMemoryBatches = [
-  {
-    id: "LOG-902",
-    route: "Sitapur → Kanpur Grain Mandi",
-    carrier: "Eicher 14ft Truck (UP-32-T-8890)",
-    driver: "Vikram Sharma (9871122334)",
-    filled: 120,
-    capacity: 150,
-    farmers: ["Ramesh S. (40 Qtl)", "Suresh P. (50 Qtl)", "Mahesh K. (30 Qtl)"],
-    savings: "₹110/Qtl",
-    status: "In Transit",
-    eta: "1 Hr 15 Mins",
-    stops: ["Sitapur Hub", "Unnao Bypass", "Kanpur APMC"],
-  },
-  {
-    id: "LOG-401",
-    route: "Lucknow Rural → City Express Hub",
-    carrier: "Mahindra Bolero Pickup (UP-32-E-1022)",
-    driver: "Satish Kumar (9123344556)",
-    filled: 75,
-    capacity: 100,
-    farmers: ["Sita Ram (30 Qtl)", "Shivam Y. (45 Qtl)"],
-    savings: "₹85/Qtl",
-    status: "Loading Cargo",
-    eta: "Departs 6:30 AM",
-    stops: ["Banthra Village", "Lucknow Transport Nagar"],
-  },
-  {
-    id: "LOG-108",
-    route: "Agra Cold Storage → Delhi Wholesale",
-    carrier: "Tata 1613 Heavy Truck (UP-80-AH-4401)",
-    driver: "Jaswant Singh (9988112233)",
-    filled: 180,
-    capacity: 200,
-    farmers: ["Manoj Verma (100 Qtl)", "Dharmendra (80 Qtl)"],
-    savings: "₹140/Qtl",
-    status: "In Transit",
-    eta: "2 Hrs 45 Mins",
-    stops: ["Agra Hub", "Mathura Toll", "Azadpur Mandi"],
-  },
-  {
-    id: "LOG-550",
-    route: "Barabanki → Lucknow Terminal Market",
-    carrier: "Swaraj Tractor Trolley (UP-41-B-9002)",
-    driver: "Gurpreet Singh (9876001122)",
-    filled: 40,
-    capacity: 60,
-    farmers: ["Gurpreet (25 Qtl)", "Anil Kumar (15 Qtl)"],
-    savings: "₹70/Qtl",
-    status: "Scheduled",
-    eta: "Departs 8:00 AM",
-    stops: ["Barabanki Square", "Dubagga Mandi"],
-  },
-];
+async function findBatch(id) {
+  const conditions = [{ batchId: id }];
+  if (/^[0-9a-fA-F]{24}$/.test(id)) conditions.unshift({ _id: id });
+  const batch = await LogisticsBatch.findOne({ $or: conditions });
+  if (!batch) throw httpError(404, 'Logistics batch not found', 'NOT_FOUND');
+  return batch;
+}
 
-/**
- * POST /api/logistics/book
- * Book logistics choosing between "Shared" (freight pooling) and "Individual" (dedicated vehicle)
- */
-router.post("/logistics/book", async (req, res) => {
+router.get('/batches', asyncHandler(async (req, res) => {
+  const { page, limit, skip } = pagination(req.query);
+  const filter = {};
+  if (req.query.status) filter.status = req.query.status;
+  if (req.query.origin) filter.origin = new RegExp(escapeRegExp(String(req.query.origin).slice(0, 100)), 'i');
+  if (req.query.destination) filter.destination = new RegExp(escapeRegExp(String(req.query.destination).slice(0, 100)), 'i');
+  const [batches, total] = await Promise.all([
+    LogisticsBatch.find(filter).sort({ schedule: 1, createdAt: -1 }).skip(skip).limit(limit).lean(),
+    LogisticsBatch.countDocuments(filter),
+  ]);
+  res.json({ success: true,      batches: batches.map(document => ({ ...serializeBatch(document), contact: '' })), pagination: paginationMeta(total, page, limit) });
+}));
+
+router.post('/batches', requireRole('Farmer', 'Trader'), asyncHandler(async (req, res) => {
+  const origin = text(req.body?.origin, 'origin');
+  const destination = text(req.body?.destination, 'destination');
+  const schedule = new Date(req.body?.schedule);
+  if (Number.isNaN(schedule.getTime())) throw httpError(400, 'Invalid schedule', 'VALIDATION_ERROR');
+  const estimatedArrival = req.body?.estimatedArrival ? new Date(req.body.estimatedArrival) : null;
+  if (estimatedArrival && Number.isNaN(estimatedArrival.getTime())) throw httpError(400, 'Invalid estimated arrival', 'VALIDATION_ERROR');
+  const comparisonCost = req.body?.comparisonCost === undefined || req.body?.comparisonCost === null || req.body?.comparisonCost === ''
+    ? null : positive(req.body.comparisonCost, 'comparisonCost', true);
+  const batch = await LogisticsBatch.create({
+    batchId: `LOG-${Date.now().toString(36).toUpperCase()}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
+    owner: req.user._id,
+    origin,
+    destination,
+    route: `${origin} → ${destination}`,
+    vehicleType: text(req.body?.vehicleType || 'Shared Farm Carrier', 'vehicleType', true, 120),
+    carrier: text(req.body?.carrier, 'carrier'),
+    contact: text(req.body?.contact || '', 'contact', false, 80),
+    capacity: positive(req.body?.capacity, 'capacity'),
+    cost: req.body?.cost === undefined ? 0 : positive(req.body.cost, 'cost', true),
+    comparisonCost,
+    schedule,
+    estimatedArrival,
+    status: 'Scheduled',
+    statusHistory: [{ status: 'Scheduled', note: 'Batch created' }],
+  });
+  res.status(201).json({ success: true, batch: serializeBatch(batch) });
+}));
+
+router.get('/batches/:id', asyncHandler(async (req, res) => {
+  const batch = await findBatch(req.params.id);
+  const participants = await LogisticsParticipant.find({ batch: batch._id, status: 'Joined' }).sort({ createdAt: 1 }).lean();
+  const serializedBatch = serializeBatch(batch);
+  if (!req.user) serializedBatch.contact = '';
+  res.json({ success: true, batch: serializedBatch, participants: participants.map(serializeParticipant) });
+}));
+
+router.post('/batches/:id/join', requireRole('Farmer'), asyncHandler(async (req, res) => {
+  const id = req.params.id;
+  const batchIdentity = await findBatch(id);
+  const quantity = positive(req.body?.quantity, 'quantity');
+  const crop = text(req.body?.crop, 'crop', true, 120);
+  await LogisticsParticipant.init();
+  const existingParticipant = await LogisticsParticipant.findOne({ batch: batchIdentity._id, user: req.user._id });
+  if (existingParticipant?.status === 'Joined') {
+    throw httpError(409, 'User already joined this batch', 'DUPLICATE_PARTICIPATION');
+  }
+  const batch = await LogisticsBatch.findOneAndUpdate(
+    {
+      _id: batchIdentity._id,
+      status: 'Scheduled',
+      $expr: { $lte: [{ $add: [{ $ifNull: ['$pooledQuantity', 0] }, quantity] }, '$capacity'] },
+    },
+    { $inc: { pooledQuantity: quantity }, $set: { updatedAt: new Date() } },
+    { returnDocument: 'after' },
+  );
+  if (!batch) {
+    const current = await LogisticsBatch.findById(batchIdentity._id).lean();
+    if (!current) throw httpError(404, 'Logistics batch not found', 'NOT_FOUND');
+    if (current.status !== 'Scheduled') throw httpError(409, 'Batch is not open for joining', 'BATCH_NOT_OPEN');
+    throw httpError(409, 'Insufficient batch capacity', 'CAPACITY_FULL');
+  }
   try {
-    const {
-      userPhone,
-      userName,
-      bookingType,
-      route,
-      vehicleType,
-      carrier,
+    const details = {
+      crop,
       quantity,
-      cropType,
-      pickupLocation,
-      dropLocation,
-      pickupDate,
-      estimatedCost,
-      savings,
-      batchId,
-    } = req.body;
-
-    const cleanPhone = normalizePhone(userPhone);
-    if (!cleanPhone) {
-      return res.status(400).json({ error: "User phone number is required" });
-    }
-
-    if (!bookingType || !["Shared", "Individual"].includes(bookingType)) {
-      return res.status(400).json({
-        error: "Invalid bookingType. Must be 'Shared' (Freight Pooling) or 'Individual' (Private Vehicle).",
+      userName: req.user.name,
+      unit: 'Quintal',
+      status: 'Joined',
+      updatedAt: new Date(),
+    };
+    const history = { status: 'Joined', note: 'Capacity reserved', timestamp: new Date() };
+    let participant;
+    if (existingParticipant) {
+      participant = await LogisticsParticipant.findOneAndUpdate(
+        { _id: existingParticipant._id, status: 'Cancelled' },
+        { $set: details, $push: { statusHistory: history } },
+        { returnDocument: 'after', runValidators: true },
+      );
+      if (!participant) throw httpError(409, 'User already joined this batch', 'DUPLICATE_PARTICIPATION');
+    } else {
+      participant = await LogisticsParticipant.create({
+        ...details,
+        bookingId: `BOOK-${Date.now().toString(36).toUpperCase()}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
+        batch: batch._id,
+        user: req.user._id,
+        statusHistory: [history],
       });
     }
-
-    if (!route && (!pickupLocation || !dropLocation)) {
-      return res.status(400).json({ error: "Route or pickup and drop locations are required" });
-    }
-
-    const calculatedRoute = route || `${pickupLocation} → ${dropLocation}`;
-    const bookingId = generateBookingId();
-
-    const booking = await LogisticsBooking.create({
-      bookingId,
-      userPhone: cleanPhone,
-      userName: userName || "Farmer",
-      bookingType, // "Shared" or "Individual"
-      route: calculatedRoute,
-      vehicleType: vehicleType || (bookingType === "Individual" ? "Private Dedicated Truck" : "Shared Pooled Carrier"),
-      carrier: carrier || "",
-      quantity: quantity || (bookingType === "Shared" ? "10 Qtl" : "Full Vehicle Load"),
-      cropType: cropType || "Farm Produce",
-      pickupLocation: pickupLocation || "",
-      dropLocation: dropLocation || "",
-      pickupDate: pickupDate || new Date().toISOString().split("T")[0],
-      estimatedCost: Number(estimatedCost) || 0,
-      savings: bookingType === "Shared" ? (savings || "Saved ~25% with pooling") : "Direct dedicated service",
-      status: "Scheduled",
-      batchId: batchId || "",
-    });
-
-    // If booking was pooled into an existing batch, update the in-memory batch payload
-    if (bookingType === "Shared" && batchId) {
-      const batch = inMemoryBatches.find((b) => b.id === batchId);
-      if (batch && batch.filled < batch.capacity) {
-        batch.filled = Math.min(batch.capacity, batch.filled + 10);
-        const tag = `${userName || "Farmer"} (10 Qtl)`;
-        if (!batch.farmers.includes(tag)) batch.farmers.push(tag);
-      }
-    }
-
-    res.status(201).json({ success: true, booking });
-  } catch (err) {
-    console.error("Logistics booking error:", err);
-    res.status(500).json({ error: "Failed to create logistics booking: " + err.message });
+    return res.status(201).json({ success: true, participant: serializeParticipant(participant), batch: serializeBatch(batch) });
+  } catch (error) {
+    await LogisticsBatch.updateOne(
+      { _id: batch._id, pooledQuantity: { $gte: quantity } },
+      { $inc: { pooledQuantity: -quantity }, $set: { updatedAt: new Date() } },
+    );
+    if (error.code === 11000) throw httpError(409, 'User already joined this batch', 'DUPLICATE_PARTICIPATION');
+    throw error;
   }
-});
+}));
 
-/**
- * GET /api/logistics/bookings
- * Fetch bookings, optionally filtered by ?phone=
- */
-router.get("/logistics/bookings", async (req, res) => {
-  try {
-    const filter = {};
-    if (req.query.phone) {
-      filter.userPhone = normalizePhone(req.query.phone);
-    }
-    const bookings = await LogisticsBooking.find(filter)
-      .sort({ createdAt: -1 })
-      .lean();
-
-    res.json({ success: true, bookings });
-  } catch (err) {
-    console.error("Fetch bookings error:", err);
-    res.status(500).json({ error: "Failed to load bookings", bookings: [] });
+router.patch('/batches/:id/status', asyncHandler(async (req, res) => {
+  const batch = await findBatch(req.params.id);
+  if (!ownResource(batch, req.user)) throw httpError(403, 'Only the batch owner can update status', 'FORBIDDEN');
+  const status = req.body?.status;
+  const note = String(req.body?.note || '').trim();
+  if (!Object.hasOwn(TRANSITIONS, status)) throw httpError(400, 'Invalid batch status', 'VALIDATION_ERROR');
+  if (!TRANSITIONS[batch.status].includes(status)) {
+    throw httpError(409, `Cannot change ${batch.status} to ${status}`, 'INVALID_STATUS_TRANSITION');
   }
-});
-
-/**
- * GET /api/logistics/batches
- * Fetch active logistics batches open for freight pooling
- */
-router.get("/logistics/batches", (req, res) => {
-  res.json({ success: true, batches: inMemoryBatches });
-});
-
-/**
- * POST /api/logistics/batches
- * Deploy a new shared logistics freight batch
- */
-router.post("/logistics/batches", (req, res) => {
-  try {
-    const { route, carrier, capacity, driver, savings, eta } = req.body;
-    if (!route || !carrier) {
-      return res.status(400).json({ error: "Route and carrier details are required" });
-    }
-
-    const newBatch = {
-      id: `LOG-${Math.floor(100 + Math.random() * 900)}`,
-      route: String(route).trim(),
-      carrier: String(carrier).trim(),
-      driver: driver || "Verified Regional Transporter",
-      filled: 0,
-      capacity: Number(capacity) || 100,
-      farmers: [],
-      savings: savings || "₹95/Qtl",
-      status: "Scheduled",
-      eta: eta || "Departs Today",
-      stops: [route.split("→")[0]?.trim() || "Hub", route.split("→")[1]?.trim() || "Mandi"],
-    };
-
-    inMemoryBatches.unshift(newBatch);
-    res.status(201).json({ success: true, batch: newBatch });
-  } catch (err) {
-    console.error("Create batch error:", err);
-    res.status(500).json({ error: "Failed to create freight batch" });
+  const updated = await LogisticsBatch.findOneAndUpdate(
+    { _id: batch._id, status: batch.status },
+    {
+      $set: { status, ...(status === 'Cancelled' ? { pooledQuantity: 0 } : {}) },
+      $push: { statusHistory: { status, note: note || `Batch updated to ${status}`, timestamp: new Date() } },
+    },
+    { returnDocument: 'after', runValidators: true },
+  );
+  if (!updated) throw httpError(409, 'Batch status changed concurrently', 'STATUS_CONFLICT');
+  if (status === 'Cancelled') {
+    await LogisticsParticipant.updateMany(
+      { batch: batch._id, status: 'Joined' },
+      { $set: { status: 'Cancelled' }, $push: { statusHistory: { status: 'Cancelled', note: 'Batch cancelled', timestamp: new Date() } } },
+    );
   }
-});
+  res.json({ success: true, batch: serializeBatch(updated) });
+}));
+
+router.get('/participations/mine', asyncHandler(async (req, res) => {
+  const participants = await LogisticsParticipant.find({ user: req.user._id }).sort({ createdAt: -1 }).limit(100).lean();
+  const serialized = participants.map(serializeParticipant);
+  res.json({ success: true, participants: serialized, participations: serialized });
+}));
+
+router.delete('/participants/:id', asyncHandler(async (req, res) => {
+  const original = await LogisticsParticipant.findById(objectId(req.params.id));
+  if (!original) throw httpError(404, 'Participant not found', 'NOT_FOUND');
+  if (serializeId(original.user) !== serializeId(req.user)) throw httpError(403, 'Only the participant can cancel this booking', 'FORBIDDEN');
+  const participant = await LogisticsParticipant.findOneAndUpdate(
+    { _id: original._id, user: req.user._id, status: 'Joined' },
+    {
+      $set: { status: 'Cancelled' },
+      $push: { statusHistory: { status: 'Cancelled', note: 'Participant cancelled; capacity restored', timestamp: new Date() } },
+    },
+    { returnDocument: 'after', runValidators: true },
+  );
+  if (!participant) throw httpError(409, 'Participant booking is already cancelled', 'INVALID_STATUS_TRANSITION');
+  const batch = await LogisticsBatch.findOneAndUpdate(
+    { _id: participant.batch, pooledQuantity: { $gte: participant.quantity } },
+    { $inc: { pooledQuantity: -participant.quantity }, $set: { updatedAt: new Date() } },
+    { returnDocument: 'after' },
+  );
+  if (!batch) {
+    await LogisticsParticipant.updateOne({ _id: participant._id }, { $set: { status: 'Joined' } });
+    throw httpError(409, 'Capacity could not be restored safely', 'CAPACITY_RESTORE_FAILED');
+  }
+  res.json({ success: true, participant: serializeParticipant(participant), batch: serializeBatch(batch) });
+}));
 
 export default router;
