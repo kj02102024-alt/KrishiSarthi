@@ -3,13 +3,9 @@ import crypto from "node:crypto";
 import dotenv from "dotenv";
 import mongoose from "mongoose";
 import { downloadMedia, sendTextMessage } from "../services/whatsappService.js";
-import {
-  chatWithAssistant,
-  extractListingFromText,
-  transcribeAudio,
-} from "../services/geminiService.js";
-import User from "../models/User.js";
-import Listing from "../models/Listing.js";
+import { transcribeAudio } from "../services/geminiService.js";
+import { handleWhatsAppText } from "../services/whatsappMarketplace.js";
+import WhatsAppMessageLog from "../models/WhatsAppMessageLog.js";
 
 dotenv.config();
 
@@ -17,7 +13,6 @@ const router = Router();
 const getVerifyToken = () => String(process.env.WHATSAPP_VERIFY_TOKEN || "").trim();
 const getAppSecret = () => String(process.env.WHATSAPP_APP_SECRET || "").trim();
 
-// Kept in this route to avoid changing the application's existing model exports.
 const webhookMessageSchema = new mongoose.Schema(
   {
     messageId: { type: String, required: true, unique: true },
@@ -59,121 +54,58 @@ function parseEventBody(req, rawBody) {
   }
 }
 
-function parseListingJson(raw) {
-  if (!raw) return null;
-  let parsed;
-  if (typeof raw === "object") {
-    parsed = raw;
-  } else {
-    const cleaned = String(raw).replace(/```json/gi, "").replace(/```/g, "").trim();
-    const start = cleaned.indexOf("{");
-    const end = cleaned.lastIndexOf("}");
-    if (start === -1 || end === -1) return null;
-    try {
-      parsed = JSON.parse(cleaned.slice(start, end + 1));
-    } catch {
-      return null;
-    }
-  }
-
-  return {
-    item: String(parsed?.item || "").trim(),
-    qty: String(parsed?.qty || "").trim(),
-    price: Number(parsed?.price),
-    location: String(parsed?.location || "").trim(),
-  };
-}
-
-function last10Digits(value) {
-  return String(value || "").replace(/\D/g, "").slice(-10);
-}
-
-function isCompleteListing(listing) {
-  return Boolean(
-    listing
-    && listing.item.length > 1
-    && listing.qty
-    && listing.location
-    && Number.isFinite(listing.price)
-    && listing.price > 0
-  );
-}
-
-function appearsToBeListingIntent(text) {
-  const lower = String(text || "").toLowerCase();
-  const listingKeywords = [
-    "sell", "bechna", "bechana", "bechni", "uplabdh", "available", "stock",
-    "quintal", "qtl", "kg", "kilo", "ton", "tonnes", "rupees", "rs", "₹", "rate", "bhav",
-  ];
-  return listingKeywords.reduce((count, keyword) => count + (lower.includes(keyword) ? 1 : 0), 0) >= 2;
-}
-
-async function findOrCreateFarmer(whatsappId, profileName) {
-  const phone = last10Digits(whatsappId);
-  if (!/^\d{10}$/.test(phone) || mongoose.connection.readyState !== 1) return null;
-
+async function processStatusUpdate(statusEvent) {
+  const messageId = statusEvent?.id;
+  const status = statusEvent?.status;
+  if (!messageId || !["sent", "delivered", "read", "failed"].includes(status)) return;
+  if (mongoose.connection.readyState !== 1) return;
+  const firstError = Array.isArray(statusEvent.errors) ? statusEvent.errors[0] : null;
+  const timestamp = statusEvent.timestamp ? new Date(Number(statusEvent.timestamp) * 1000) : null;
   try {
-    let user = await User.findOne({
-      $or: [{ phone }, { whatsappId: String(whatsappId) }],
-    });
-    if (!user) {
-      return await User.create({
-        phone,
-        whatsappId: String(whatsappId),
-        name: profileName || "Farmer",
-        role: "Farmer",
-        source: "whatsapp",
-      });
-    }
-
-    let changed = false;
-    if (!user.whatsappId) {
-      user.whatsappId = String(whatsappId);
-      changed = true;
-    }
-    if (profileName && user.name === "Farmer") {
-      user.name = profileName;
-      changed = true;
-    }
-    if (changed) await user.save();
-    return user;
+    await WhatsAppMessageLog.findOneAndUpdate(
+      { messageId },
+      {
+        $set: {
+          recipient: statusEvent.recipient_id || "",
+          status,
+          errorCode: firstError?.code !== undefined ? String(firstError.code) : null,
+          errorTitle: firstError?.title || null,
+          providerTimestamp: timestamp && !Number.isNaN(timestamp.getTime()) ? timestamp : null,
+        },
+      },
+      { upsert: true, returnDocument: "after" },
+    );
   } catch (error) {
-    console.warn("[WhatsApp Webhook] Farmer persistence failed:", error.message);
-    return null;
+    console.warn("[WhatsApp Webhook] Could not persist message status:", error.message);
   }
-}
-
-async function persistListing(listing, farmer, extractedText) {
-  return Listing.create({
-    item: listing.item,
-    qty: listing.qty,
-    price: listing.price,
-    location: listing.location,
-    farmerId: farmer._id,
-    phone: farmer.phone,
-    farmerName: farmer.name || "Farmer",
-    source: "whatsapp",
-    rawMessage: extractedText,
-  });
 }
 
 async function processIncomingMessage(message, contact) {
   const from = message.from;
   const senderName = contact?.profile?.name || "Farmer";
   let extractedText = "";
-  let isVoice = false;
+  let interactiveId = "";
 
   if (message.type === "text") {
     extractedText = String(message.text?.body || "").trim();
+  } else if (message.type === "interactive") {
+    interactiveId = String(
+      message.interactive?.button_reply?.id
+      || message.interactive?.list_reply?.id
+      || ""
+    ).trim();
+    extractedText = String(
+      message.interactive?.button_reply?.title
+      || message.interactive?.list_reply?.title
+      || interactiveId
+    ).trim();
   } else if (message.type === "audio") {
-    isVoice = true;
     const mediaId = message.audio?.id;
     const originalMimeType = message.audio?.mime_type || "audio/ogg";
     if (!mediaId) {
       await sendTextMessage(from, "Could not read that voice note. Please send it again; no transcription was produced.");
       return;
     }
-
     try {
       const { buffer, mimeType } = await downloadMedia(mediaId);
       extractedText = await transcribeAudio(buffer, mimeType || originalMimeType);
@@ -188,87 +120,17 @@ async function processIncomingMessage(message, contact) {
   } else {
     await sendTextMessage(
       from,
-      "🌾 *Welcome to KrishiSarthi!*\n\nSend a crop-care question, or provide the produce item, quantity with unit, your price, and location for a listing. You can also send a voice note when transcription is configured."
+      "🌾 *Welcome to KrishiSarthi!*\n\nSend *MENU* to browse produce, sell crops, check orders, post demands, or join shared freight routes. You can also send a voice note when transcription is configured."
     );
     return;
   }
 
-  if (!String(extractedText).trim()) {
-    await sendTextMessage(from, "No words were detected. Please try again; no transcription or listing was generated.");
+  if (!extractedText && !interactiveId) {
+    await sendTextMessage(from, "No words were detected. Send *MENU* to use KrishiSarthi commands.");
     return;
   }
 
-  if (appearsToBeListingIntent(extractedText)) {
-    let listing;
-    try {
-      listing = parseListingJson(await extractListingFromText(extractedText));
-    } catch (error) {
-      const reason = error?.code === "not_configured" ? "not configured" : "unavailable";
-      await sendTextMessage(
-        from,
-        `AI listing extraction is ${reason}. Your listing was not published and no listing details were generated. Please try again later or use the Local Market listing form.`
-      );
-      return;
-    }
-
-    if (!isCompleteListing(listing)) {
-      await sendTextMessage(
-        from,
-        "The item, quantity, positive numeric price, and location could not all be verified. Your listing was not published. Please provide those details explicitly."
-      );
-      return;
-    }
-
-    if (mongoose.connection.readyState !== 1) {
-      await sendTextMessage(
-        from,
-        "The listing database is unavailable, so your listing could not be saved and was not published. Please try again after the database connection is restored."
-      );
-      return;
-    }
-
-    const farmer = await findOrCreateFarmer(from, senderName);
-    if (!farmer?._id) {
-      await sendTextMessage(
-        from,
-        "Your farmer record could not be saved or verified, so the listing was not published. Please try again later."
-      );
-      return;
-    }
-
-    try {
-      await persistListing(listing, farmer, extractedText);
-    } catch (error) {
-      console.error("[WhatsApp Webhook] Listing persistence failed:", error.message);
-      await sendTextMessage(
-        from,
-        "Your listing could not be saved in MongoDB and was not published. Please try again later."
-      );
-      return;
-    }
-
-    await sendTextMessage(
-      from,
-      `✅ *Listing Published on KrishiSarthi*\n\n🌾 *Item:* ${listing.item}\n📦 *Quantity:* ${listing.qty}\n💰 *Recorded Price:* ₹${listing.price}\n📍 *Location:* ${listing.location}\n\nThe listing was saved in MongoDB and is now available in Local Market. Confirm price units and terms directly with buyers.`
-    );
-    return;
-  }
-
-  try {
-    const aiReply = String(await chatWithAssistant(extractedText, "hi") || "").trim();
-    if (!aiReply) {
-      await sendTextMessage(from, "The AI provider returned no answer. No AI response was generated; please try again.");
-      return;
-    }
-    const voicePrefix = isVoice ? `🎙️ *Voice Note Transcribed:* "${extractedText}"\n\n` : "";
-    await sendTextMessage(from, `${voicePrefix}🌱 *KrishiSarthi Gemini AI:*\n\n${aiReply}`);
-  } catch (error) {
-    const reason = error?.code === "not_configured" ? "not configured" : "temporarily unavailable";
-    await sendTextMessage(
-      from,
-      `KrishiSarthi AI is ${reason}. No AI answer was generated. Please try again later or use the relevant section of the KrishiSarthi web portal.`
-    );
-  }
+  await handleWhatsAppText({ from, senderName, text: extractedText, interactiveId });
 }
 
 router.get(["/", "/webhook", "/webhook/whatsapp"], (req, res) => {
@@ -314,7 +176,6 @@ async function claimIncomingMessage(messageId) {
       return { claimed: true, persistent: true, messageId };
     } catch (error) {
       if (error?.code === 11000) return { claimed: false, persistent: true, messageId };
-      // Without a receipt, processing could duplicate listing and notification side effects.
       console.error("[WhatsApp Webhook] Could not persist message receipt:", error.message);
       return { claimed: false, persistent: false, messageId };
     }
@@ -345,9 +206,13 @@ async function handleIncomingPayload(body) {
     const changes = Array.isArray(entry?.changes) ? entry.changes : [];
     for (const change of changes) {
       const value = change?.value || {};
+      const statuses = Array.isArray(value.statuses) ? value.statuses : [];
+      for (const statusEvent of statuses) {
+        await processStatusUpdate(statusEvent);
+      }
+
       const messages = Array.isArray(value.messages) ? value.messages : [];
       const contacts = Array.isArray(value.contacts) ? value.contacts : [];
-
       for (const message of messages) {
         if (!message?.from) continue;
         const receipt = await claimIncomingMessage(message.id);
@@ -363,7 +228,7 @@ async function handleIncomingPayload(body) {
           try {
             await sendTextMessage(
               message.from,
-              "KrishiSarthi could not process this message. No listing or AI result was saved; please try again."
+              "KrishiSarthi could not process this message. No listing, order, or AI result was saved; please try again."
             );
           } catch (sendError) {
             console.error("[WhatsApp Webhook] Could not send error notice:", sendError.message);

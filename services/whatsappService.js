@@ -239,6 +239,218 @@ export async function sendTextMessage(to, body) {
   });
 }
 
+/** Send interactive reply buttons (max 3 buttons per Meta Cloud API spec). */
+export async function sendInteractiveButtons(to, bodyText, buttons = [], { headerText = "", footerText = "" } = {}) {
+  if (!isWhatsAppConfigured()) {
+    return result("not_configured", false, { error: "WhatsApp Cloud API is not configured" });
+  }
+  const recipient = formatWhatsAppRecipient(to);
+  if (!recipient) return result("invalid_recipient", true, { error: "A valid recipient is required" });
+  const validButtons = buttons
+    .filter((btn) => btn?.id && btn?.title)
+    .slice(0, 3)
+    .map((btn) => ({
+      type: "reply",
+      reply: {
+        id: String(btn.id).slice(0, 256),
+        title: String(btn.title).slice(0, 20),
+      },
+    }));
+  if (!validButtons.length) return sendTextMessage(to, bodyText);
+
+  const interactive = {
+    type: "button",
+    body: { text: String(bodyText || "").slice(0, 1024) },
+    action: { buttons: validButtons },
+  };
+  if (headerText) interactive.header = { type: "text", text: String(headerText).slice(0, 60) };
+  if (footerText) interactive.footer = { text: String(footerText).slice(0, 60) };
+
+  let response;
+  try {
+    response = await fetchWithRetry(
+      `${getApiBase()}/${encodeURIComponent(getPhoneNumberId())}/messages`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${getToken()}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          messaging_product: "whatsapp",
+          recipient_type: "individual",
+          to: recipient,
+          type: "interactive",
+          interactive,
+        }),
+      }
+    );
+  } catch (error) {
+    return result(error.code === "timeout" ? "timeout" : "network_error", true, { error: error.message });
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    return result("provider_error", true, {
+      error: `WhatsApp provider returned HTTP ${response.status}`,
+      providerStatus: response.status,
+    });
+  }
+  return result("accepted", true, {
+    messageId: data?.messages?.[0]?.id || null,
+    providerStatus: response.status,
+  });
+}
+
+/** Send interactive list menu (up to 10 rows across sections per Meta Cloud API spec). */
+export async function sendInteractiveList(to, bodyText, buttonText, sections = [], { headerText = "", footerText = "" } = {}) {
+  if (!isWhatsAppConfigured()) {
+    return result("not_configured", false, { error: "WhatsApp Cloud API is not configured" });
+  }
+  const recipient = formatWhatsAppRecipient(to);
+  if (!recipient) return result("invalid_recipient", true, { error: "A valid recipient is required" });
+  const normalizedSections = sections
+    .map((section) => ({
+      title: String(section.title || "Options").slice(0, 24),
+      rows: (section.rows || []).slice(0, 10).map((row) => ({
+        id: String(row.id).slice(0, 200),
+        title: String(row.title).slice(0, 24),
+        ...(row.description ? { description: String(row.description).slice(0, 72) } : {}),
+      })),
+    }))
+    .filter((section) => section.rows.length > 0);
+  if (!normalizedSections.length) return sendTextMessage(to, bodyText);
+
+  const interactive = {
+    type: "list",
+    body: { text: String(bodyText || "").slice(0, 1024) },
+    action: {
+      button: String(buttonText || "Options").slice(0, 20),
+      sections: normalizedSections,
+    },
+  };
+  if (headerText) interactive.header = { type: "text", text: String(headerText).slice(0, 60) };
+  if (footerText) interactive.footer = { text: String(footerText).slice(0, 60) };
+
+  let response;
+  try {
+    response = await fetchWithRetry(
+      `${getApiBase()}/${encodeURIComponent(getPhoneNumberId())}/messages`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${getToken()}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          messaging_product: "whatsapp",
+          recipient_type: "individual",
+          to: recipient,
+          type: "interactive",
+          interactive,
+        }),
+      }
+    );
+  } catch (error) {
+    return result(error.code === "timeout" ? "timeout" : "network_error", true, { error: error.message });
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    return result("provider_error", true, {
+      error: `WhatsApp provider returned HTTP ${response.status}`,
+      providerStatus: response.status,
+    });
+  }
+  return result("accepted", true, {
+    messageId: data?.messages?.[0]?.id || null,
+    providerStatus: response.status,
+  });
+}
+
+/**
+ * Send OTP via Meta Cloud API. Uses WHATSAPP_OTP_TEMPLATE authentication template
+ * when configured (required for business-initiated messages outside the 24h window);
+ * falls back to a plain text message otherwise.
+ */
+export async function sendOtpMessage(to, otp, expiryMinutes = 5) {
+  if (!isWhatsAppConfigured()) {
+    return result("not_configured", false, { error: "WhatsApp Cloud API is not configured" });
+  }
+  const recipient = formatWhatsAppRecipient(to);
+  if (!recipient) return result("invalid_recipient", true, { error: "A valid recipient is required" });
+  const templateName = String(process.env.WHATSAPP_OTP_TEMPLATE || "").trim();
+  const templateLang = String(process.env.WHATSAPP_OTP_TEMPLATE_LANG || "en_US").trim();
+
+  if (templateName) {
+    let response;
+    try {
+      response = await fetchWithRetry(
+        `${getApiBase()}/${encodeURIComponent(getPhoneNumberId())}/messages`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${getToken()}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            messaging_product: "whatsapp",
+            recipient_type: "individual",
+            to: recipient,
+            type: "template",
+            template: {
+              name: templateName,
+              language: { code: templateLang },
+              components: [
+                {
+                  type: "body",
+                  parameters: [{ type: "text", text: String(otp) }],
+                },
+                {
+                  type: "button",
+                  sub_type: "url",
+                  index: "0",
+                  parameters: [{ type: "text", text: String(otp) }],
+                },
+              ],
+            },
+          }),
+        }
+      );
+    } catch (error) {
+      return result(error.code === "timeout" ? "timeout" : "network_error", true, { error: error.message });
+    }
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      return result("provider_error", true, {
+        error: `WhatsApp OTP template returned HTTP ${response.status}`,
+        providerStatus: response.status,
+      });
+    }
+    return result("accepted", true, {
+      messageId: data?.messages?.[0]?.id || null,
+      providerStatus: response.status,
+      template: templateName,
+    });
+  }
+
+  return sendTextMessage(
+    recipient,
+    `Your KrishiSarthi verification code is *${otp}*.\n\nIt expires in ${expiryMinutes} minutes. Do not share this code with anyone.`
+  );
+}
+
+/** Notify batch participants about a route status update or cancellation. */
+export async function sendRouteStatusUpdate(recipientPhone, batch, note = "") {
+  if (!batch || !recipientPhone) return result("invalid_recipient", isWhatsAppConfigured());
+  const noteLine = note ? `\n📝 *Note:* ${note}` : "";
+  const text = `🚚 *KrishiSarthi Logistics Route Update*
+
+Route *${batch.batchId}* (${batch.origin} → ${batch.destination}) is now:
+👉 *${String(batch.status || "Updated").toUpperCase()}*${noteLine}
+
+Open KrishiSarthi Logistics to view route details.`;
+  return sendTextMessage(recipientPhone, text);
+}
+
 function summarizeNotifications(results) {
   if (!results.length) return result("invalid_recipient", isWhatsAppConfigured());
   const accepted = results.every((entry) => entry.status === "accepted");

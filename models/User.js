@@ -12,6 +12,10 @@ const userSchema = new mongoose.Schema(
     location: { type: String, default: '', trim: true, maxlength: 160 },
     language: { type: String, default: 'en', trim: true, maxlength: 12 },
     avatarUrl: { type: String, default: '', trim: true, maxlength: 500 },
+    phoneVerified: { type: Boolean, default: false },
+    phoneVerifiedAt: { type: Date, default: null },
+    whatsappLinked: { type: Boolean, default: false },
+    whatsappLinkedAt: { type: Date, default: null },
   },
   { timestamps: true },
 );

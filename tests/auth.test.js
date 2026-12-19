@@ -2,6 +2,8 @@ import test, { after, before, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import request from 'supertest';
 import { createTestContext, resetCollections } from './helpers/setup.js';
+import { OtpRecord, generateOtp, hashOtp, verifyOtp } from '../services/otpService.js';
+import User from '../models/User.js';
 
 let context;
 let app;
@@ -78,54 +80,143 @@ test('a tampered session cookie cannot restore an identity', async () => {
   assert.equal(response.body.authenticated, false);
 });
 
-test('Firebase auth verifies the ID token and derives the user server-side', async () => {
+test('OTP crypto helpers use constant-time compare and safely reject malformed hashes', () => {
+  const otp = generateOtp(6);
+  assert.match(otp, /^\d{6}$/);
+  const hashed = hashOtp(otp, 'testsalt123', process.env);
+  assert.equal(verifyOtp(otp, hashed, 'testsalt123', process.env), true);
+  assert.equal(verifyOtp('000000' === otp ? '111111' : '000000', hashed, 'testsalt123', process.env), false);
+  assert.equal(verifyOtp(otp, 'not-a-valid-hex-hash', 'testsalt123', process.env), false);
+  assert.equal(verifyOtp(null, hashed, 'testsalt123', process.env), false);
+  assert.equal(verifyOtp(otp, hashed, 'wrong-salt', process.env), false);
+});
+
+test('OTP send fails honestly when no external provider is configured', async () => {
   const { createApp } = await import('../app.js');
-  let receivedToken;
-  const firebaseApp = createApp({
-    env: process.env,
-    verifyFirebaseToken: async (token) => {
-      receivedToken = token;
-      return {
-        uid: 'firebase-uid-1',
-        phone_number: '+919876543212',
-        name: 'Verified Firebase User',
-        role: 'Trader',
-      };
+  const unconfiguredApp = createApp({
+    env: {
+      NODE_ENV: 'test',
+      SESSION_SECRET: 'test-session-secret-that-is-at-least-32-chars',
     },
   });
-  const agent = request.agent(firebaseApp);
-  const login = await agent.post('/api/auth/firebase').send({
-    idToken: 'real-token-from-client',
-    role: 'Farmer',
-    name: 'Untrusted Client Name',
+  const res = await request(unconfiguredApp).post('/api/auth/otp/send').send({ phone: '9876543299' });
+  assert.equal(res.status, 503);
+  assert.equal(res.body.success, false);
+  assert.equal(res.body.sent, false);
+  assert.equal(res.body.delivered, false);
+  assert.equal(res.body.code, 'OTP_PROVIDER_NOT_CONFIGURED');
+  assert.equal('otp' in res.body, false);
+});
+
+test('OTP lifecycle enforces hashing, cooldown, expiry, max attempts, single-use, and role protection', async () => {
+  const { createApp } = await import('../app.js');
+  const sent = [];
+  const otpApp = createApp({
+    env: {
+      ...process.env,
+      OTP_EXPIRY_MINUTES: '5',
+      OTP_MAX_ATTEMPTS: '3',
+      OTP_RESEND_COOLDOWN_SECONDS: '30',
+    },
+    otpSender: async (phone, otp) => {
+      sent.push({ phone, otp });
+      return { provider: 'mock_test_provider', status: 'accepted', accepted: true, messageId: `msg-${sent.length}` };
+    },
   });
-  assert.equal(login.status, 200);
-  assert.equal(receivedToken, 'real-token-from-client');
-  assert.equal(login.body.mode, 'firebase');
-  assert.equal(login.body.user.firebaseUid, 'firebase-uid-1');
-  assert.equal(login.body.user.role, 'Trader');
-  assert.equal(login.body.user.name, 'Verified Firebase User');
-  assert.equal(login.body.user.phone, '9876543212');
 
-  const restored = await agent.get('/api/auth/session');
-  assert.equal(restored.body.user.id, login.body.user.id);
-  assert.equal(restored.body.mode, 'firebase');
+  const agent = request.agent(otpApp);
+
+  // 1. Send OTP
+  const sendRes = await agent.post('/api/auth/otp/send').send({ phone: '+91 98765 43220' });
+  assert.equal(sendRes.status, 200);
+  assert.equal(sendRes.body.accepted, true);
+  assert.equal(sendRes.body.delivered, false);
+  assert.equal('otp' in sendRes.body, false);
+  assert.equal(sent.length, 1);
+
+  const stored = await OtpRecord.findOne({ phone: '9876543220' }).lean();
+  assert.ok(stored);
+  assert.notEqual(stored.otpHash, sent[0].otp);
+  assert.ok(stored.salt.length >= 16);
+
+  // 2. Resend immediately is blocked by 30s cooldown
+  const cooldownRes = await agent.post('/api/auth/otp/send').send({ phone: '9876543220' });
+  assert.equal(cooldownRes.status, 429);
+  assert.equal(cooldownRes.body.code, 'OTP_RESEND_COOLDOWN');
+  assert.ok(Number(cooldownRes.headers['retry-after']) >= 1);
+
+  // 3. Verify succeeds once, creates verified user, issues session
+  const verifyRes = await agent.post('/api/auth/otp/verify').send({
+    phone: '9876543220',
+    otp: sent[0].otp,
+    name: 'Verified OTP Trader',
+    role: 'Trader',
+  });
+  assert.equal(verifyRes.status, 200);
+  assert.equal(verifyRes.body.authenticated, true);
+  assert.equal(verifyRes.body.mode, 'otp');
+  assert.equal(verifyRes.body.user.role, 'Trader');
+  assert.equal(verifyRes.body.user.phoneVerified, true);
+
+  // 4. Replay of the same OTP fails (single-use)
+  const replayRes = await agent.post('/api/auth/otp/verify').send({
+    phone: '9876543220',
+    otp: sent[0].otp,
+  });
+  assert.equal(replayRes.status, 400);
+  assert.equal(replayRes.body.code, 'OTP_NOT_FOUND');
+
+  // 5. Existing user cannot escalate/overwrite role via OTP verify
+  await OtpRecord.deleteMany({ phone: '9876543220' });
+  await agent.post('/api/auth/otp/send').send({ phone: '9876543220' });
+  const roleRes = await agent.post('/api/auth/otp/verify').send({
+    phone: '9876543220',
+    otp: sent[1].otp,
+    role: 'Farmer',
+  });
+  assert.equal(roleRes.status, 200);
+  assert.equal(roleRes.body.user.role, 'Trader');
+  const dbUser = await User.findOne({ phone: '9876543220' }).lean();
+  assert.equal(dbUser.role, 'Trader');
+
+  // 6. Expired OTP fails
+  await agent.post('/api/auth/otp/send').send({ phone: '9876543221' });
+  await OtpRecord.updateOne({ phone: '9876543221' }, { $set: { expiryAt: new Date(Date.now() - 1000) } });
+  const expiredRes = await agent.post('/api/auth/otp/verify').send({ phone: '9876543221', otp: sent[2].otp });
+  assert.equal(expiredRes.status, 400);
+  assert.equal(expiredRes.body.code, 'OTP_EXPIRED');
+
+  // 7. Max 3 wrong attempts invalidates OTP
+  await agent.post('/api/auth/otp/send').send({ phone: '9876543222' });
+  const wrongOtp = sent[3].otp === '123456' ? '654321' : '123456';
+  const a1 = await agent.post('/api/auth/otp/verify').send({ phone: '9876543222', otp: wrongOtp });
+  const a2 = await agent.post('/api/auth/otp/verify').send({ phone: '9876543222', otp: wrongOtp });
+  const a3 = await agent.post('/api/auth/otp/verify').send({ phone: '9876543222', otp: wrongOtp });
+  assert.equal(a1.status, 400);
+  assert.equal(a2.status, 400);
+  assert.equal(a3.status, 429);
+  assert.equal(a3.body.code, 'OTP_MAX_ATTEMPTS');
+  assert.equal(await OtpRecord.countDocuments({ phone: '9876543222' }), 0);
+
+  // 8. Concurrent verify of same OTP succeeds strictly ONCE
+  await agent.post('/api/auth/otp/send').send({ phone: '9876543223' });
+  const [r1, r2] = await Promise.all([
+    request(otpApp).post('/api/auth/otp/verify').send({ phone: '9876543223', otp: sent[4].otp }),
+    request(otpApp).post('/api/auth/otp/verify').send({ phone: '9876543223', otp: sent[4].otp }),
+  ]);
+  assert.equal([r1.status, r2.status].filter((s) => s === 200).length, 1);
 });
 
-test('Firebase auth fails closed when Admin credentials are not configured', async () => {
-  const response = await request(app).post('/api/auth/firebase').send({ idToken: 'token' });
-  assert.equal(response.status, 503);
-  assert.equal(response.body.success, false);
-  assert.equal(response.body.code, 'FIREBASE_NOT_CONFIGURED');
-});
-
-test('public config exposes feature state but no Admin credentials', async () => {
+test('public config exposes honest feature state without leaking credentials', async () => {
   const response = await request(app).get('/api/config/public');
   assert.equal(response.status, 200);
   assert.equal(response.body.success, true);
   assert.equal(response.body.demoAuthEnabled, true);
-  assert.equal(response.body.firebase.configured, false);
+  assert.equal(typeof response.body.otp.configured, 'boolean');
+  assert.equal(response.body.otp.expiryMinutes, 5);
+  assert.equal(response.body.otp.maxAttempts, 3);
   assert.equal(response.body.payments.online, false);
   assert.match(response.body.payments.label, /no online payment collected/i);
   assert.equal(JSON.stringify(response.body).includes('PRIVATE_KEY'), false);
+  assert.equal(JSON.stringify(response.body).includes('SESSION_SECRET'), false);
 });

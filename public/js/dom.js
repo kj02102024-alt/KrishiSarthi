@@ -184,12 +184,21 @@ export function closeModal() {
 
 export function confirmDialog({ title = 'Confirm action', message, confirmText = 'Confirm', destructive = false } = {}) {
   return new Promise(resolve => {
-    const done = value => { closeModal(); resolve(value); };
+    let settled = false;
+    const settle = value => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const done = value => {
+      settle(value);
+      closeModal();
+    };
     openModal({
       title,
       content: h('p', { className: 'text-sm leading-6 text-slate-600', text: message }),
       actions: [button({ text: 'Cancel', onClick: () => done(false) }), button({ text: confirmText, className: destructive ? 'btn btn-danger' : 'btn btn-primary', onClick: () => done(true) })],
-      onClose: () => resolve(false),
+      onClose: () => settle(false),
     });
   });
 }

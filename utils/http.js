@@ -35,5 +35,75 @@ export function paginationMeta(total, page, limit) {
 }
 
 export function escapeRegExp(value) {
-  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return String(value).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\$&');
+}
+
+export function validateUserOwnsResource(resource, user) {
+  if (!resource || !user) return false;
+  const resourceId = String(resource._id || resource.id || resource);
+  const userId = String(user._id || user.id);
+  return resourceId === userId;
+}
+
+/**
+ * Check if the request user has the required role.
+ */
+export function checkRole(user, allowedRoles) {
+  if (!user || !allowedRoles.includes(user.role)) return false;
+  return true;
+}
+
+/**
+ * Generate a safe summary of a document for API responses.
+ * Removes sensitive fields and normalizes quantity/price fields.
+ */
+export function safeDocumentSummary(document, options = {}) {
+  if (!document) return null;
+  const doc = document.toObject ? document.toObject() : document;
+  const result = {
+    id: doc._id.toString(),
+    _id: doc._id.toString(),
+  };
+
+  // Copy allowed fields based on document type
+  const allowed = options.allowed || [];
+  for (const key of allowed) {
+    if (doc[key] !== undefined) {
+      result[key] = doc[key];
+    }
+  }
+
+  // Default safe fields for common document types
+  if (options.type === 'user') {
+    result.name = doc.name;
+    result.role = doc.role;
+    result.language = doc.language;
+    result.location = doc.location;
+    result.avatarUrl = doc.avatarUrl;
+    result.source = doc.source;
+  } else if (options.type === 'listing') {
+    result.item = doc.item;
+    result.description = doc.description;
+    result.quantity = doc.quantity;
+    result.unit = doc.unit || 'Kg';
+    result.unitPrice = doc.unitPrice;
+    result.price = doc.price;
+    result.location = doc.location;
+    result.availability = doc.availability;
+    result.imageUrl = doc.imageUrl;
+    result.farmerName = doc.farmerName;
+  } else if (options.type === 'order') {
+    result.orderId = doc.orderId;
+    result.item = doc.item;
+    result.qty = doc.qty;
+    result.quantity = doc.quantity;
+    result.unit = doc.unit || 'Kg';
+    result.unitPrice = doc.unitPrice;
+    result.price = doc.price;
+    result.totalAmount = doc.totalAmount;
+    result.status = doc.status;
+    result.orderType = doc.orderType;
+  }
+
+  return result;
 }

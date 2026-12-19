@@ -59,6 +59,8 @@ function statusLabel(status, t) {
   const value = String(status || '').trim();
   if (!value) return t('unavailable', {}, 'Unavailable');
   if (normalizedStatus(value) === 'confirmed') return t('status_confirmed', {}, 'Confirmed');
+  if (normalizedStatus(value) === 'order placed') return t('status_order_placed', {}, 'Order Placed');
+  if (normalizedStatus(value) === 'dispatched') return t('status_dispatched', {}, 'Dispatched');
   const key = statusKey(value);
   return key === 'status' ? value : t(key, {}, value);
 }
@@ -335,7 +337,7 @@ function pager(state, t, onPage) {
 
 export default async function render(container, context = {}) {
   const t = makeTranslator(context);
-  const state = { page: 1, pages: 1, total: null, filters: { status: '', direction: '' } };
+  const state = { page: 1, pages: 1, total: null, filters: { status: '', orderType: '' } };
   let requestVersion = 0;
   let currentOrders = [];
 
@@ -353,7 +355,7 @@ export default async function render(container, context = {}) {
         page: state.page,
         limit: PAGE_SIZE,
         status: state.filters.status,
-        orderType: state.filters.direction,
+        orderType: state.filters.orderType,
       })}`);
       if (version !== requestVersion || !container.isConnected) return;
       const data = responseData(payload);
@@ -364,7 +366,7 @@ export default async function render(container, context = {}) {
       clear(results);
       summary.textContent = t('items_count', { count: data.total ?? data.orders.length }, '{count} items');
       if (!currentOrders.length) {
-        const hasFilters = Boolean(state.filters.status || state.filters.direction);
+        const hasFilters = Boolean(state.filters.status || state.filters.orderType);
         results.append(emptyState({
           title: t('no_orders', {}, 'No orders found'),
           message: hasFilters
@@ -374,7 +376,7 @@ export default async function render(container, context = {}) {
           action: hasFilters ? button({
             text: t('clear_filters', {}, 'Clear filters'), iconName: 'fa-filter-circle-xmark',
             onClick: async () => {
-              state.filters = { status: '', direction: '' };
+              state.filters = { status: '', orderType: '' };
               state.page = 1;
               const form = container.querySelector('[data-order-filters]');
               form?.reset();
@@ -495,7 +497,7 @@ export default async function render(container, context = {}) {
         await loadOrders();
       },
       reset: () => {
-        state.filters = { status: '', direction: '' };
+        state.filters = { status: '', orderType: '' };
         state.page = 1;
       },
     },
@@ -503,7 +505,7 @@ export default async function render(container, context = {}) {
   field({
     label: t('status', {}, 'Status'), name: 'status', value: '', options: [
       { value: '', label: t('all_statuses', {}, 'All statuses') },
-      ...['Order Requested', 'Accepted', 'Processing', 'Ready for Dispatch', 'In Transit', 'Delivered', 'Cancelled'].map(value => ({ value, label: statusLabel(value, t) })),
+      ...['Order Placed', 'Confirmed', 'Dispatched', 'In Transit', 'Delivered', 'Cancelled'].map(value => ({ value, label: statusLabel(value, t) })),
     ],
   }),
   field({

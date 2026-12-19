@@ -58,9 +58,13 @@ export function createApp(options = {}) {
   const verifyFirebaseToken = options.verifyFirebaseToken || createFirebaseVerifier(env);
   app.locals.sessionManager = sessionManager;
   app.locals.auth = auth;
+  app.locals.otpSender = options.otpSender || null;
   app.locals.verifyFirebaseToken = verifyFirebaseToken;
+  app.locals.whatsAppConfigured = Boolean(
+    env.WHATSAPP_TOKEN && env.WHATSAPP_PHONE_NUMBER_ID
+  );
 
-  app.use('/api/auth', auth.optionalAuth, authRouter({ sessionManager, ...auth }));
+  app.use('/api/auth', auth.optionalAuth, authRouter({ sessionManager, otpSender: options.otpSender || null, ...auth }));
   app.use('/api/config', configRouter);
   app.use('/api', auth.optionalAuth);
   app.use('/api/local-market', localMarketRouter);

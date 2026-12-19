@@ -13,25 +13,13 @@ services:
         value: "true"
       - key: SESSION_SECRET
         generateValue: true
+      - key: OTP_SECRET
+        generateValue: true
       - key: MONGODB_URI
         sync: false
-      - key: FIREBASE_PROJECT_ID
+      - key: SMS_OTP_WEBHOOK_URL
         sync: false
-      - key: FIREBASE_CLIENT_EMAIL
-        sync: false
-      - key: FIREBASE_PRIVATE_KEY
-        sync: false
-      - key: FIREBASE_WEB_API_KEY
-        sync: false
-      - key: FIREBASE_WEB_AUTH_DOMAIN
-        sync: false
-      - key: FIREBASE_WEB_PROJECT_ID
-        sync: false
-      - key: FIREBASE_WEB_STORAGE_BUCKET
-        sync: false
-      - key: FIREBASE_WEB_MESSAGING_SENDER_ID
-        sync: false
-      - key: FIREBASE_WEB_APP_ID
+      - key: SMS_OTP_API_KEY
         sync: false
       - key: WHATSAPP_TOKEN
         sync: false
@@ -41,6 +29,10 @@ services:
         sync: false
       - key: WHATSAPP_APP_SECRET
         sync: false
+      - key: WHATSAPP_OTP_TEMPLATE
+        sync: false
+      - key: WHATSAPP_OTP_TEMPLATE_LANG
+        value: "en_US"
       - key: WHATSAPP_API_VERSION
         value: "v20.0"
       - key: GEMINI_API_KEY

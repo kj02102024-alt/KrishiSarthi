@@ -9,6 +9,8 @@ import { requireDatabase } from '../middleware/database.js';
 import { asyncHandler, httpError, objectId, pagination, paginationMeta } from '../utils/http.js';
 import { PAYMENT_LABEL, serializeOrder } from '../utils/orders.js';
 import { serializeId } from '../utils/serializers.js';
+import { createNotification } from '../utils/notifications.js';
+import { sendOrderConfirmation, sendOrderStatusUpdate } from '../services/whatsappService.js';
 
 const router = Router();
 router.use(requireDatabase, (req, res, next) => req.app.locals.auth.requireAuth(req, res, next));
@@ -123,6 +125,17 @@ router.post('/', asyncHandler(async (req, res) => {
       paymentLabel: PAYMENT_LABEL,
       timeline: [{ status: 'Order Placed', note: PAYMENT_LABEL }],
     });
+    await createNotification({
+      user: sellerId,
+      type: 'order',
+      title: `New order ${order.orderId}`,
+      message: `${req.user.name} placed a ${orderType.toLowerCase()} order for ${order.item} (${order.qty}).`,
+      link: '#/orders',
+    });
+    // Best-effort real WhatsApp notification (never blocks or fakes delivery).
+    sendOrderConfirmation(order).catch((err) => {
+      console.warn('[Orders] WhatsApp confirmation notification skipped:', err.message);
+    });
     return res.status(201).json({ success: true, order: serializeOrder(order) });
   } catch (error) {
     try {
@@ -146,6 +159,9 @@ router.get('/', asyncHandler(async (req, res) => {
   const filter = { $or: own };
   if (req.query.direction === 'purchases') filter.buyer = req.user._id;
   if (req.query.direction === 'sales') filter.seller = req.user._id;
+  if (req.query.orderType && ['Local', 'Wholesale'].includes(req.query.orderType)) {
+    filter.orderType = req.query.orderType;
+  }
   if (req.query.status) filter.status = req.query.status;
   const [orders, total] = await Promise.all([
     Order.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
@@ -198,6 +214,17 @@ async function updateStatus(req, res) {
       throw httpError(409, 'Order was cancelled but the referenced listing no longer exists', 'INVENTORY_RESTORE_UNAVAILABLE');
     }
   }
+  const recipient = access.buyer && status === 'Cancelled' ? order.seller : order.buyer;
+  await createNotification({
+    user: recipient,
+    type: 'order',
+    title: `Order ${order.orderId} · ${status}`,
+    message: note || `Order for ${order.item} moved to ${status}.`,
+    link: '#/orders',
+  });
+  sendOrderStatusUpdate(updated, note).catch((err) => {
+    console.warn('[Orders] WhatsApp status notification skipped:', err.message);
+  });
   return res.json({ success: true, order: serializeOrder(updated) });
 }
 

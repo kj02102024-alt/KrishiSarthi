@@ -386,9 +386,46 @@ export default async function render(container, context = {}) {
     ),
   );
   const profileHost = h('div', { className: 'stack space-y-4' });
+  const whatsappHost = h('div', { className: 'stack space-y-4' });
   const activityHost = h('div', { className: 'stack space-y-4' });
-  page.append(profileHost, activityHost);
+  page.append(profileHost, whatsappHost, activityHost);
   clear(container).append(page);
+
+  function drawWhatsAppCard() {
+    const codeBox = h('div', { className: 'mt-3' });
+    const linkBtn = button({
+      text: profile?.whatsappLinked ? 'Generate new WhatsApp link code' : 'Link WhatsApp account',
+      iconName: 'fa-link',
+      className: 'btn btn-primary',
+      onClick: async () => {
+        linkBtn.disabled = true;
+        try {
+          const payload = await apiRequest('/api/users/me/whatsapp-link', { method: 'POST' });
+          clear(codeBox).append(
+            h('div', { className: 'notice notice-info' },
+              icon('fa-comment-dots'),
+              h('div', {},
+                h('strong', { text: `Send: LINK ${payload.code}` }),
+                h('p', { className: 'text-sm', text: `${payload.instruction}${payload.whatsappConfigured ? '' : ' (WhatsApp Cloud API webhook secret must be configured to receive live messages.)'}` }),
+              ),
+            ),
+          );
+        } catch (error) {
+          toast(error.message, 'error');
+        } finally {
+          linkBtn.disabled = false;
+        }
+      },
+    });
+    clear(whatsappHost).append(
+      card({
+        title: 'WhatsApp Marketplace Link',
+        subtitle: 'Connect your WhatsApp number to manage listings, orders, demands and freight routes directly from chat.',
+        actions: [badge(profile?.whatsappLinked ? 'Linked' : 'Not linked', profile?.whatsappLinked ? 'green' : 'amber')],
+        children: [linkBtn, codeBox],
+      }),
+    );
+  }
 
   function drawProfile() {
     clear(profileHost).append(
@@ -399,6 +436,7 @@ export default async function render(container, context = {}) {
         drawProfile();
       }),
     );
+    drawWhatsAppCard();
   }
 
   function drawActivity() {

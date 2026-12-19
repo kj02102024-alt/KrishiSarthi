@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import User from '../models/User.js';
 import Listing from '../models/Listing.js';
@@ -5,6 +6,7 @@ import WholesaleLot from '../models/WholesaleLot.js';
 import Demand from '../models/Demand.js';
 import Order from '../models/Order.js';
 import LogisticsParticipant from '../models/LogisticsParticipant.js';
+import WhatsAppLinkCode from '../models/WhatsAppLinkCode.js';
 import { requireDatabase } from '../middleware/database.js';
 import { asyncHandler, httpError } from '../utils/http.js';
 import { serializeUser, serializeProduce } from '../utils/serializers.js';
@@ -36,7 +38,10 @@ router.patch('/me', asyncHandler(async (req, res) => {
   }
   if (req.body.avatarUrl !== undefined) {
     const avatarUrl = String(req.body.avatarUrl).trim();
-    if (avatarUrl && !/^https:\/\/[^\s]+$/i.test(avatarUrl)) throw httpError(400, 'Avatar must be a valid HTTPS URL', 'VALIDATION_ERROR');
+    const isValidLocalAsset = /^\/assets\/[a-zA-Z0-9._/-]+$/.test(avatarUrl) && !avatarUrl.includes('..');
+    if (avatarUrl && !isValidLocalAsset && !/^https:\/\/[^\s]+$/i.test(avatarUrl)) {
+      throw httpError(400, 'Avatar must be a valid HTTPS URL or /assets/ path', 'VALIDATION_ERROR');
+    }
     if (avatarUrl.length > 500) throw httpError(400, 'Avatar URL is too long', 'VALIDATION_ERROR');
     updates.avatarUrl = avatarUrl;
   }
@@ -59,6 +64,27 @@ router.get('/me/activity', asyncHandler(async (req, res) => {
     demands: demands.map(serializeDemand),
     orders: orders.map(serializeOrder),
     participants: participants.map(serializeParticipant),
+  });
+}));
+
+// Generate a short-lived single-use code to link this web account with WhatsApp.
+router.post('/me/whatsapp-link', asyncHandler(async (req, res) => {
+  await WhatsAppLinkCode.deleteMany({ user: req.user._id, used: false });
+  const code = crypto.randomInt(100000, 1000000).toString();
+  const codeHash = crypto.createHash('sha256').update(code).digest('hex');
+  const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+  await WhatsAppLinkCode.create({
+    codeHash,
+    user: req.user._id,
+    expiryAt: expiresAt,
+    used: false,
+  });
+  res.status(201).json({
+    success: true,
+    code,
+    instruction: `Send "LINK ${code}" to the KrishiSarthi WhatsApp number within 10 minutes.`,
+    expiresAt,
+    whatsappConfigured: Boolean(req.app.locals.env.WHATSAPP_TOKEN && req.app.locals.env.WHATSAPP_PHONE_NUMBER_ID),
   });
 }));
 

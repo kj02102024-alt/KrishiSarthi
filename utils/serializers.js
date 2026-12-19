@@ -20,6 +20,8 @@ export function serializeUser(user) {
     location: value.location || '',
     language: value.language || 'en',
     avatarUrl: value.avatarUrl || '',
+    phoneVerified: Boolean(value.phoneVerified),
+    whatsappLinked: Boolean(value.whatsappLinked || value.whatsappId),
     source: value.source || 'web',
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,

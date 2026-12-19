@@ -7,6 +7,7 @@ import { requireDatabase } from '../middleware/database.js';
 import { demandPayload, serializeDemand, serializeDemandResponse } from '../utils/demands.js';
 import { asyncHandler, escapeRegExp, httpError, objectId, pagination, paginationMeta } from '../utils/http.js';
 import { ownResource, serializeId, serializeProduce } from '../utils/serializers.js';
+import { createNotification } from '../utils/notifications.js';
 
 const router = Router();
 router.use(requireDatabase);
@@ -85,6 +86,13 @@ router.post('/:id/responses', requireRole('Farmer'), asyncHandler(async (req, re
     proposedRate,
     notes,
   });
+  await createNotification({
+    user: demand.buyer,
+    type: 'demand',
+    title: `Supply offer for ${demand.crop}`,
+    message: `${req.user.name} offered ${quantity} ${demand.unit} at ₹${proposedRate} / ${demand.unit}.`,
+    link: '#/demands',
+  });
   res.status(201).json({ success: true, response: serializeDemandResponse(response), demand: serializeDemand(demand) });
 }));
 
@@ -110,12 +118,34 @@ router.patch('/:id/responses/:responseId', requireAuth, asyncHandler(async (req,
   if (farmer && status !== 'Withdrawn') throw httpError(400, 'Farmer may withdraw a response', 'VALIDATION_ERROR');
   if (!buyer && !farmer) throw httpError(403, 'Not authorized', 'FORBIDDEN');
   if (response.status !== 'Pending') throw httpError(409, 'Response status is already final', 'INVALID_STATUS_TRANSITION');
-  response.status = status;
-  await response.save();
+  const updatedResponse = await DemandResponse.findOneAndUpdate(
+    { _id: response._id, status: 'Pending' },
+    { $set: { status } },
+    { returnDocument: 'after' },
+  );
+  if (!updatedResponse) throw httpError(409, 'Response status is already final', 'INVALID_STATUS_TRANSITION');
+  response.status = updatedResponse.status;
   if (buyer && status === 'Accepted') {
-    demand.status = 'Fulfilled';
-    await demand.save();
+    const fulfilled = await Demand.findOneAndUpdate(
+      { _id: demand._id, status: 'Open' },
+      { $set: { status: 'Fulfilled' } },
+      { returnDocument: 'after' },
+    );
+    if (!fulfilled) {
+      await DemandResponse.updateOne({ _id: response._id }, { $set: { status: 'Pending' } });
+      throw httpError(409, 'Demand was already fulfilled concurrently', 'DEMAND_CLOSED');
+    }
+    demand.status = fulfilled.status;
     await DemandResponse.updateMany({ demand: demand._id, _id: { $ne: response._id }, status: 'Pending' }, { $set: { status: 'Rejected' } });
+  }
+  if (buyer) {
+    await createNotification({
+      user: response.farmer,
+      type: 'demand',
+      title: `Demand response ${status}`,
+      message: `Your supply offer for ${demand.crop} was ${status.toLowerCase()}.`,
+      link: '#/demands',
+    });
   }
   res.json({ success: true, response: serializeDemandResponse(response), demand: serializeDemand(demand) });
 }));

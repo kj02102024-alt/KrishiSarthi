@@ -2,10 +2,13 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import LogisticsBatch from '../models/LogisticsBatch.js';
 import LogisticsParticipant from '../models/LogisticsParticipant.js';
+import User from '../models/User.js';
 import { requireDatabase } from '../middleware/database.js';
 import { asyncHandler, escapeRegExp, httpError, objectId, pagination, paginationMeta } from '../utils/http.js';
 import { serializeBatch, serializeParticipant } from '../utils/logistics.js';
 import { ownResource, serializeId } from '../utils/serializers.js';
+import { createNotification } from '../utils/notifications.js';
+import { sendRouteStatusUpdate } from '../services/whatsappService.js';
 
 const router = Router();
 router.use(requireDatabase, (req, res, next) => req.app.locals.auth.requireAuth(req, res, next));
@@ -142,7 +145,11 @@ router.post('/batches/:id/join', requireRole('Farmer'), asyncHandler(async (req,
         statusHistory: [history],
       });
     }
-    return res.status(201).json({ success: true, participant: serializeParticipant(participant), batch: serializeBatch(batch) });
+    return res.status(201).json({
+      success: true,
+      participant: serializeParticipant(participant),
+      batch: serializeBatch(batch),
+    });
   } catch (error) {
     await LogisticsBatch.updateOne(
       { _id: batch._id, pooledQuantity: { $gte: quantity } },
@@ -153,15 +160,14 @@ router.post('/batches/:id/join', requireRole('Farmer'), asyncHandler(async (req,
   }
 }));
 
-router.patch('/batches/:id/status', asyncHandler(async (req, res) => {
-  const batch = await findBatch(req.params.id);
-  if (!ownResource(batch, req.user)) throw httpError(403, 'Only the batch owner can update status', 'FORBIDDEN');
-  const status = req.body?.status;
-  const note = String(req.body?.note || '').trim();
+async function transitionBatchStatus(batch, user, status, rawNote) {
+  if (!ownResource(batch, user)) throw httpError(403, 'Only the batch owner can update status', 'FORBIDDEN');
+  const note = String(rawNote || '').trim();
   if (!Object.hasOwn(TRANSITIONS, status)) throw httpError(400, 'Invalid batch status', 'VALIDATION_ERROR');
   if (!TRANSITIONS[batch.status].includes(status)) {
     throw httpError(409, `Cannot change ${batch.status} to ${status}`, 'INVALID_STATUS_TRANSITION');
   }
+  let joinedParticipants = await LogisticsParticipant.find({ batch: batch._id, status: 'Joined' }).select('user').lean();
   const updated = await LogisticsBatch.findOneAndUpdate(
     { _id: batch._id, status: batch.status },
     {
@@ -177,6 +183,35 @@ router.patch('/batches/:id/status', asyncHandler(async (req, res) => {
       { $set: { status: 'Cancelled' }, $push: { statusHistory: { status: 'Cancelled', note: 'Batch cancelled', timestamp: new Date() } } },
     );
   }
+  if (joinedParticipants.length) {
+    const userIds = joinedParticipants.map((entry) => entry.user);
+    await Promise.all(userIds.map((userId) => createNotification({
+      user: userId,
+      type: 'logistics',
+      title: `Route ${batch.route} · ${status}`,
+      message: note || (status === 'Cancelled' ? 'The logistics batch owner cancelled this route.' : `Route status updated to ${status}.`),
+      link: '#/logistics',
+    })));
+    // Best-effort WhatsApp updates to joined participants.
+    User.find({ _id: { $in: userIds } }).select('phone whatsappId').lean().then((users) => {
+      for (const participantUser of users) {
+        const target = participantUser.whatsappId || participantUser.phone;
+        if (target) sendRouteStatusUpdate(target, updated, note).catch(() => {});
+      }
+    }).catch(() => {});
+  }
+  return updated;
+}
+
+router.patch('/batches/:id/status', asyncHandler(async (req, res) => {
+  const batch = await findBatch(req.params.id);
+  const updated = await transitionBatchStatus(batch, req.user, req.body?.status, req.body?.note);
+  res.json({ success: true, batch: serializeBatch(updated) });
+}));
+
+router.delete('/batches/:id', asyncHandler(async (req, res) => {
+  const batch = await findBatch(req.params.id);
+  const updated = await transitionBatchStatus(batch, req.user, 'Cancelled', req.body?.note || 'Cancelled by route owner');
   res.json({ success: true, batch: serializeBatch(updated) });
 }));
 
@@ -190,6 +225,10 @@ router.delete('/participants/:id', asyncHandler(async (req, res) => {
   const original = await LogisticsParticipant.findById(objectId(req.params.id));
   if (!original) throw httpError(404, 'Participant not found', 'NOT_FOUND');
   if (serializeId(original.user) !== serializeId(req.user)) throw httpError(403, 'Only the participant can cancel this booking', 'FORBIDDEN');
+  const parentBatch = await LogisticsBatch.findById(original.batch).select('status').lean();
+  if (!parentBatch || !['Scheduled', 'Loading Cargo'].includes(parentBatch.status)) {
+    throw httpError(409, 'Cannot cancel participation after the route has departed or closed', 'BATCH_NOT_CANCELLABLE');
+  }
   const participant = await LogisticsParticipant.findOneAndUpdate(
     { _id: original._id, user: req.user._id, status: 'Joined' },
     {

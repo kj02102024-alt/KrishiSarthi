@@ -1,10 +1,5 @@
 import { apiRequest } from './api.js';
 
-let firebaseAuth = null;
-let confirmationResult = null;
-let recaptchaVerifier = null;
-let firebaseModules = null;
-
 export function normalizeIndianPhone(raw) {
   let digits = String(raw || '').replace(/\D/g, '');
   if (digits.length === 12 && digits.startsWith('91')) digits = digits.slice(2);
@@ -39,63 +34,39 @@ export async function demoLogin(profile) {
   return responseUser(payload);
 }
 
-export async function logout() {
-  try {
-    await apiRequest('/api/auth/logout', { method: 'POST' });
-  } finally {
-    confirmationResult = null;
-    if (firebaseAuth) await firebaseAuth.signOut().catch(() => {});
-  }
-}
-
-export async function initializeFirebase(firebaseConfig) {
-  if (!firebaseConfig?.apiKey || !firebaseConfig?.projectId || !firebaseConfig?.appId) {
-    throw new Error('Firebase phone authentication is not configured.');
-  }
-  if (firebaseAuth) return;
-  const [appModule, authModule] = await Promise.all([
-    import('https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js'),
-    import('https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js'),
-  ]);
-  firebaseModules = { appModule, authModule };
-  const app = appModule.getApps().length ? appModule.getApp() : appModule.initializeApp(firebaseConfig);
-  firebaseAuth = authModule.getAuth(app);
-  firebaseAuth.useDeviceLanguage();
-}
-
-export async function sendFirebaseOtp(rawPhone, containerId = 'recaptcha-container') {
-  if (!firebaseAuth || !firebaseModules) throw new Error('Firebase is not initialized.');
+export async function sendPhoneOtp(rawPhone) {
   const phone = normalizeIndianPhone(rawPhone);
   if (!phone) throw new Error('Enter a valid Indian mobile number with 10 digits.');
-  if (recaptchaVerifier) {
-    try { recaptchaVerifier.clear(); } catch { /* a consumed verifier is already invalid */ }
-  }
-  const { RecaptchaVerifier, signInWithPhoneNumber } = firebaseModules.authModule;
-  recaptchaVerifier = new RecaptchaVerifier(firebaseAuth, containerId, { size: 'invisible' });
-  await recaptchaVerifier.render();
-  confirmationResult = await signInWithPhoneNumber(firebaseAuth, `+91${phone}`, recaptchaVerifier);
-  return `+91${phone}`;
+  const payload = await apiRequest('/api/auth/otp/send', {
+    method: 'POST',
+    body: { phone },
+  });
+  return { ...payload, phone, destination: `+91 ${phone}` };
 }
 
-export async function verifyFirebaseOtp(code, profile) {
-  if (!confirmationResult) throw new Error('No phone verification request exists. Request a new OTP.');
+export async function verifyPhoneOtp(code, profile) {
   const cleanCode = String(code || '').replace(/\D/g, '');
   if (cleanCode.length !== 6) throw new Error('Enter the complete 6-digit verification code.');
-  const result = await confirmationResult.confirm(cleanCode);
-  const idToken = await result.user.getIdToken();
-  const cleanProfile = authFormPayload({ ...profile, phone: result.user.phoneNumber || profile.phone });
-  const payload = await apiRequest('/api/auth/firebase', {
+  const cleanPhone = normalizeIndianPhone(profile?.phone);
+  if (!cleanPhone) throw new Error('Enter a valid Indian mobile number with 10 digits.');
+  const payload = await apiRequest('/api/auth/otp/verify', {
     method: 'POST',
-    body: { idToken, profile: cleanProfile },
+    body: {
+      phone: cleanPhone,
+      otp: cleanCode,
+      name: String(profile?.name || '').trim(),
+      role: profile?.role || 'Farmer',
+      language: profile?.language || 'en',
+      location: String(profile?.location || '').trim(),
+    },
   });
-  confirmationResult = null;
   return responseUser(payload);
 }
 
+export async function logout() {
+  await apiRequest('/api/auth/logout', { method: 'POST' });
+}
+
 export function clearRecaptcha() {
-  if (recaptchaVerifier) {
-    try { recaptchaVerifier.clear(); } catch { /* no-op */ }
-  }
-  recaptchaVerifier = null;
-  confirmationResult = null;
+  // No-op: Firebase client reCAPTCHA is no longer required for server-side OTP authentication.
 }

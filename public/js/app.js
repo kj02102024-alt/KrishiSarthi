@@ -1,6 +1,6 @@
 import { apiRequest } from './api.js';
 import { initAssistant } from './assistant.js';
-import { authFormPayload, clearRecaptcha, demoLogin, getPublicConfig, initializeFirebase, logout as authLogout, restoreSession, sendFirebaseOtp, verifyFirebaseOtp } from './authService.js';
+import { authFormPayload, clearRecaptcha, demoLogin, getPublicConfig, logout as authLogout, restoreSession, sendPhoneOtp, verifyPhoneOtp } from './authService.js';
 import { normalizeConfig, normalizeRoute, userInitials } from './appUtils.js';
 import { applyTranslations, createTranslator, persistLanguage, savedLanguage, SUPPORTED_LANGUAGES } from './i18n.js';
 import { button, clear, closeModal, emptyState, errorState, h, handleModalKeys, icon, openModal, confirmDialog, skeleton, toast } from './dom.js';
@@ -30,11 +30,44 @@ state.t = createTranslator(state.language);
 
 let assistant;
 let activeVoice = null;
+let resendTimer = null;
+
+function stopResendTimer() {
+  if (resendTimer) {
+    clearInterval(resendTimer);
+    resendTimer = null;
+  }
+}
+
+function startResendCooldown(seconds = 30) {
+  stopResendTimer();
+  const buttonElement = document.getElementById('otp-resend');
+  if (!buttonElement) return;
+  let remaining = Math.max(1, Number(seconds) || 30);
+  const label = buttonElement.querySelector('span') || buttonElement;
+  buttonElement.disabled = true;
+  label.textContent = `Resend OTP in ${remaining}s`;
+  resendTimer = setInterval(() => {
+    remaining -= 1;
+    if (remaining <= 0) {
+      stopResendTimer();
+      buttonElement.disabled = false;
+      label.textContent = 'Resend OTP';
+    } else {
+      label.textContent = `Resend OTP in ${remaining}s`;
+    }
+  }, 1000);
+}
 
 function authElements() {
   return {
-    form: document.getElementById('auth-form'), otpForm: document.getElementById('otp-form'), loading: document.getElementById('auth-loading'),
-    error: document.getElementById('auth-error'), demoArea: document.getElementById('demo-auth-area'), firebaseArea: document.getElementById('firebase-auth-area'),
+    form: document.getElementById('auth-form'),
+    otpForm: document.getElementById('otp-form'),
+    loading: document.getElementById('auth-loading'),
+    error: document.getElementById('auth-error'),
+    demoArea: document.getElementById('demo-auth-area'),
+    otpArea: document.getElementById('otp-auth-area'),
+    otpNote: document.getElementById('otp-provider-note'),
   };
 }
 
@@ -60,23 +93,26 @@ function profileFromAuthForm() {
 }
 
 async function configureAuth() {
-  const { form, loading, demoArea, firebaseArea } = authElements();
+  const { form, loading, demoArea, otpArea, otpNote } = authElements();
   loading.classList.add('hidden');
   form.classList.remove('hidden');
   demoArea.classList.toggle('hidden', !state.config.demoAuthAllowed);
-  const firebaseConfig = state.config.firebaseConfig;
-  firebaseArea.classList.toggle('hidden', !firebaseConfig);
-  if (!state.config.demoAuthAllowed && !firebaseConfig) {
-    showAuthError(state.t('not_configured') + ': no authentication method is currently available.');
-  } else if (state.config.demoAuthAllowed) {
-    showAuthError('');
-  }
-  if (firebaseConfig) {
-    try { await initializeFirebase(firebaseConfig); }
-    catch (error) {
-      firebaseArea.classList.add('hidden');
-      showAuthError(`Firebase: ${error.message}`);
+  const otpConfigured = Boolean(state.config.otp?.configured);
+  if (otpArea) otpArea.classList.remove('hidden');
+  if (otpNote) {
+    if (otpConfigured) {
+      const providerLabel = state.config.otp.activeProvider === 'sms_webhook' ? 'SMS provider' : 'WhatsApp Cloud API';
+      otpNote.textContent = `OTP delivery configured via ${providerLabel} (5-min expiry).`;
+    } else {
+      otpNote.textContent = 'External OTP provider not configured on this server.';
     }
+  }
+  const sendBtn = document.getElementById('otp-send-button');
+  if (sendBtn) sendBtn.disabled = !otpConfigured;
+  if (!state.config.demoAuthAllowed && !otpConfigured) {
+    showAuthError(`${state.t('not_configured')}: no authentication method is currently available.`);
+  } else {
+    showAuthError('');
   }
 }
 
@@ -89,7 +125,10 @@ function updateHeader() {
   clear(avatar);
   if (user.avatarUrl && /^https:\/\//.test(user.avatarUrl)) avatar.append(h('img', { src: user.avatarUrl, alt: '' }));
   else avatar.textContent = userInitials(user.name);
-  document.getElementById('demo-environment-badge').classList.toggle('hidden', !(user.authMode === 'demo' || user.demo === true || state.config.demoAuthAllowed));
+  const demoBadge = document.getElementById('demo-environment-badge');
+  const isDemo = user.authMode === 'demo' || user.demo === true || state.config.demoAuthAllowed;
+  demoBadge.classList.add('hidden');
+  demoBadge.classList.toggle('sm:inline-flex', isDemo);
 }
 
 function setUser(user, { persistLocale = false } = {}) {
@@ -302,37 +341,53 @@ function bindAuth() {
     } catch (error) { showAuthError(error.message); }
     finally { setBusy(submit, false); }
   });
-  document.getElementById('firebase-login-button').addEventListener('click', async event => {
-    const firebaseButton = event.currentTarget;
+  async function triggerOtpSend(triggerButton) {
     showAuthError('');
-    setBusy(firebaseButton, true);
+    setBusy(triggerButton, true);
     try {
-      const profile = profileFromAuthForm();
-      const destination = await sendFirebaseOtp(profile.phone);
-      document.getElementById('otp-destination').textContent = `OTP sent by Firebase to ${destination}`;
+      const phone = form.elements.phone.value;
+      const result = await sendPhoneOtp(phone);
+      const providerName = result.provider === 'sms_webhook' ? 'SMS provider' : 'WhatsApp Cloud API';
+      document.getElementById('otp-destination').textContent = `OTP requested for ${result.destination} via ${providerName}. Valid for ${result.expiryMinutes || 5} minutes.`;
       form.classList.add('hidden');
       otpForm.classList.remove('hidden');
+      startResendCooldown(result.resendCooldownSeconds || 30);
       document.getElementById('otp-code').focus();
-    } catch (error) { showAuthError(error.message); }
-    finally { setBusy(firebaseButton, false); }
-  });
+    } catch (error) {
+      showAuthError(error.message);
+    } finally {
+      setBusy(triggerButton, false);
+    }
+  }
+
+  document.getElementById('otp-send-button').addEventListener('click', event => triggerOtpSend(event.currentTarget));
+  document.getElementById('otp-resend').addEventListener('click', event => triggerOtpSend(event.currentTarget));
   otpForm.addEventListener('submit', async event => {
     event.preventDefault();
     const submit = otpForm.querySelector('[type=submit]');
     setBusy(submit, true);
     showAuthError('');
     try {
-      const user = await verifyFirebaseOtp(document.getElementById('otp-code').value, profileFromAuthForm());
+      const user = await verifyPhoneOtp(document.getElementById('otp-code').value, {
+        name: form.elements.name.value,
+        phone: form.elements.phone.value,
+        role: form.elements.role.value,
+        language: form.elements.language.value,
+        location: form.elements.location.value,
+      });
       if (!user) throw new Error('The server did not return an authenticated user.');
+      stopResendTimer();
       await enterApplication(user);
     } catch (error) { showAuthError(error.message); }
     finally { setBusy(submit, false); }
   });
   document.getElementById('otp-back').addEventListener('click', () => {
+    stopResendTimer();
     clearRecaptcha();
     otpForm.classList.add('hidden');
     form.classList.remove('hidden');
     document.getElementById('otp-code').value = '';
+    showAuthError('');
   });
   document.getElementById('detect-location').addEventListener('click', event => {
     if (!navigator.geolocation) { showAuthError('Geolocation is not supported. Enter your location manually.'); return; }

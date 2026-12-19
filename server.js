@@ -38,6 +38,7 @@ async function shutdown(signal) {
   await mongoose.disconnect();
   process.exit(0);
 }
+
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 
@@ -45,3 +46,5 @@ start().catch(error => {
   console.error(`KrishiSarthi startup failed: ${error.message}`);
   process.exit(1);
 });
+
+export default createApp;

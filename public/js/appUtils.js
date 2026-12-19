@@ -13,6 +13,7 @@ export function normalizeConfig(payload = {}) {
   return {
     ...config,
     demoAuthAllowed: Boolean(config.demoAuthAllowed ?? config.demoAuthEnabled ?? config.demoMode ?? config.auth?.demo ?? false),
+    otp: config.otp || { configured: false, activeProvider: 'none', resendCooldownSeconds: 30, expiryMinutes: 5 },
     firebaseConfig: firebaseConfig?.apiKey && firebaseConfig?.projectId && firebaseConfig?.appId ? firebaseConfig : null,
     integrations: config.integrations || {},
   };

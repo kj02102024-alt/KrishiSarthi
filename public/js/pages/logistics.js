@@ -1,7 +1,7 @@
 import { apiRequest, formatDate, money, queryString } from '../api.js';
 import { badge, button, clear, confirmDialog, emptyState, errorState, field, h, icon, isOwnedBy, numericFields, openModal, closeModal, pagination, progressBar, recordId, serializeForm, skeleton, statusKey, toast } from '../dom.js';
 
-const NEXT = { Scheduled: 'Loading Cargo', 'Loading Cargo': 'Ready for Dispatch', 'Ready for Dispatch': 'In Transit', 'In Transit': 'Delivered' };
+const NEXT = { Scheduled: 'Loading Cargo', 'Loading Cargo': 'In Transit', 'In Transit': 'Delivered' };
 function normalize(batch) { return { ...batch, id: recordId(batch), capacity: Number(batch.capacity || 0), pooledQuantity: Number(batch.pooledQuantity ?? batch.filled ?? 0), remainingCapacity: Number(batch.remainingCapacity ?? Math.max(0, batch.capacity - (batch.pooledQuantity ?? batch.filled ?? 0))), cost: Number(batch.cost ?? batch.costPerQuintal ?? 0) }; }
 
 export default async function render(container, context) {
@@ -36,7 +36,7 @@ export default async function render(container, context) {
   }
 
   function batchCard(batch) {
-    const open = user.role === 'Farmer' && ['Scheduled', 'Loading Cargo', 'Ready for Dispatch'].includes(batch.status) && batch.remainingCapacity > 0;
+    const open = user.role === 'Farmer' && batch.status === 'Scheduled' && batch.remainingCapacity > 0;
     const owner = isOwnedBy(batch, user);
     return h('article', { className: 'panel flex flex-col' },
       h('div', { className: 'flex items-start justify-between gap-2' },
@@ -170,7 +170,7 @@ export default async function render(container, context) {
   const filters = h('form', { className: 'filter-bar', on: { submit: event => { event.preventDefault(); state.filters = serializeForm(filters); state.page = 1; load(); } } },
     field({ label: t('route_origin'), name: 'origin', placeholder: 'Origin' }),
     field({ label: t('route_destination'), name: 'destination', placeholder: 'Destination' }),
-    field({ label: t('status'), name: 'status', value: '', options: [{ value: '', label: 'All active' }, 'Scheduled', 'Loading Cargo', 'Ready for Dispatch', 'In Transit', 'Delivered', 'Cancelled'] }),
+    field({ label: t('status'), name: 'status', value: '', options: [{ value: '', label: 'All active' }, 'Scheduled', 'Loading Cargo', 'In Transit', 'Delivered', 'Cancelled'] }),
     h('div', { className: 'filter-actions' }, button({ text: t('apply_filters'), className: 'btn btn-primary', type: 'submit' }), button({ text: t('clear_filters'), onClick: () => { filters.reset(); state.filters = {}; state.page = 1; load(); } })),
   );
   clear(container).append(h('div', { className: 'space-y-6' },
