@@ -12,6 +12,11 @@ const SAMPLE_RATES = [
   { crop: 'Kabuli Chana', mandi: 'Indore Mandi', location: 'Madhya Pradesh', unit: 'Quintal', unitPrice: 6200, previousPrice: 6080 },
   { crop: 'Green Peas', mandi: 'Varanasi Mandi', location: 'Uttar Pradesh', unit: 'Quintal', unitPrice: 3400, previousPrice: 3320 },
   { crop: 'Soybean', mandi: 'Indore Mandi', location: 'Madhya Pradesh', unit: 'Quintal', unitPrice: 4650, previousPrice: 4580 },
+  { crop: 'Yellow Maize (Makka)', mandi: 'Bahraich Mandi', location: 'Uttar Pradesh', unit: 'Quintal', unitPrice: 2180, previousPrice: 2140 },
+  { crop: 'Masoor Dal (Red Lentils)', mandi: 'Kanpur Grain Mandi', location: 'Uttar Pradesh', unit: 'Quintal', unitPrice: 6450, previousPrice: 6390 },
+  { crop: 'Turmeric Fingers', mandi: 'Varanasi Spice Mandi', location: 'Uttar Pradesh', unit: 'Quintal', unitPrice: 13800, previousPrice: 13500 },
+  { crop: 'Desi Garlic (Lahsun)', mandi: 'Kota Mandi', location: 'Rajasthan', unit: 'Quintal', unitPrice: 13200, previousPrice: 12900 },
+  { crop: 'Cauliflower', mandi: 'Barabanki Mandi', location: 'Uttar Pradesh', unit: 'Quintal', unitPrice: 1850, previousPrice: 1920 },
 ];
 
 router.get('/', asyncHandler(async (req, res) => {
@@ -46,7 +51,7 @@ router.get('/', asyncHandler(async (req, res) => {
     const regex = new RegExp(escapeRegExp(String(req.query.location).slice(0, 100)), 'i');
     rates = rates.filter(rate => regex.test(rate.mandi) || regex.test(rate.location));
   }
-  const lastUpdated = '2026-12-27T06:00:00.000Z';
+  const lastUpdated = `${new Date().toISOString().slice(0, 10)}T06:00:00.000Z`;
   res.json({
     success: true,
     rates: rates.map(rate => ({ ...rate, price: rate.unitPrice, change: rate.unitPrice - rate.previousPrice, trend: rate.unitPrice >= rate.previousPrice ? 'up' : 'down', lastUpdated, isDemo: true })),
