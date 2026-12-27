@@ -29,6 +29,10 @@ const ENV_KEYS = [
   "GEMINI_TIMEOUT_MS",
   "GEMINI_MAX_RETRIES",
   "GEMINI_RETRY_BASE_MS",
+  "NVIDIA_API_KEY",
+  "NVIDIA_NIM_API_KEY",
+  "NVIDIA_API_KEYS",
+  "NVIDIA_MODEL",
   "WHATSAPP_TOKEN",
   "WHATSAPP_PHONE_NUMBER_ID",
   "WHATSAPP_VERIFY_TOKEN",
@@ -253,6 +257,36 @@ test("Gemini public configuration status is explicit without exposing secrets", 
   assert.equal(status.keyCount, 1);
   assert.equal(geminiService.isGeminiConfigured(), true);
   assert.equal(JSON.stringify(status).includes("test-server-key"), false);
+});
+
+test("NVIDIA NIM API key routes text calls to integrate.api.nvidia.com without exposing secrets", async () => {
+  clearIntegrationEnv();
+  process.env.NVIDIA_API_KEY = "nvapi-test-key";
+  process.env.NVIDIA_MODEL = "meta/llama-3.3-70b-instruct";
+  let calledUrl = "";
+  let calledAuth = "";
+  global.fetch = async (url, options = {}) => {
+    calledUrl = String(url);
+    calledAuth = options.headers?.Authorization || "";
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: "NVIDIA NIM response" } }],
+      }),
+    };
+  };
+
+  const status = geminiService.getGeminiConfigStatus();
+  assert.equal(status.configured, true);
+  assert.equal(status.provider, "nvidia");
+  assert.equal(status.model, "meta/llama-3.3-70b-instruct");
+  assert.equal(JSON.stringify(status).includes("nvapi-test-key"), false);
+
+  const reply = await callGemini({ contents: [{ parts: [{ text: "Test crop question" }] }] });
+  assert.equal(reply, "NVIDIA NIM response");
+  assert.equal(calledUrl, "https://integrate.api.nvidia.com/v1/chat/completions");
+  assert.equal(calledAuth, "Bearer nvapi-test-key");
 });
 
 test("WhatsApp missing configuration returns not_configured and never succeeds", async () => {

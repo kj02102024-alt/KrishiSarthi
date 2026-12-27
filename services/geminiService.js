@@ -3,6 +3,8 @@ import dotenv from "dotenv";
 dotenv.config();
 
 export const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+export const DEFAULT_NVIDIA_MODEL = "meta/llama-3.3-70b-instruct";
+const NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
 const DEFAULT_TIMEOUT_MS = 8000;
 const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_RETRY_BASE_MS = 500;
@@ -80,17 +82,45 @@ export function getGeminiApiKeys() {
   );
 }
 
+export function getNvidiaApiKeys() {
+  const candidates = [
+    process.env.NVIDIA_API_KEY,
+    process.env.NVIDIA_NIM_API_KEY,
+    ...(process.env.NVIDIA_API_KEYS ? process.env.NVIDIA_API_KEYS.split(",") : []),
+  ];
+  return Array.from(
+    new Set(
+      candidates
+        .map((key) => (key ? String(key).trim() : ""))
+        .filter((key) => key.length > 5)
+    )
+  );
+}
+
+export function getNvidiaModel() {
+  return String(process.env.NVIDIA_MODEL || DEFAULT_NVIDIA_MODEL).trim();
+}
+
+export function isNvidiaConfigured() {
+  return getNvidiaApiKeys().length > 0;
+}
+
 export function isGeminiConfigured() {
-  return getGeminiApiKeys().length > 0;
+  return isNvidiaConfigured() || getGeminiApiKeys().length > 0;
 }
 
 /** Safe for public config/health responses: metadata only, never key material. */
 export function getGeminiConfigStatus() {
-  const keyCount = getGeminiApiKeys().length;
+  const nvidiaKeys = getNvidiaApiKeys().length;
+  const geminiKeys = getGeminiApiKeys().length;
+  const usingNvidia = nvidiaKeys > 0;
   return {
-    configured: keyCount > 0,
-    model: getGeminiModel(),
-    keyCount,
+    configured: usingNvidia || geminiKeys > 0,
+    provider: usingNvidia ? "nvidia" : geminiKeys > 0 ? "gemini" : "none",
+    model: usingNvidia ? getNvidiaModel() : getGeminiModel(),
+    keyCount: usingNvidia ? nvidiaKeys : geminiKeys,
+    nvidiaConfigured: usingNvidia,
+    geminiConfigured: geminiKeys > 0,
     timeoutMs: getTimeoutMs(),
     maxTransientRetries: getMaxRetries(),
   };
@@ -215,8 +245,116 @@ export async function generateOnce(model, payload, apiKey) {
   return parts.map((part) => (typeof part?.text === "string" ? part.text : "")).join("");
 }
 
-/** Call Gemini with bounded transient retries and server-key rotation. Never fabricate a reply. */
+function extractTextFromGeminiPayload(payload) {
+  const contents = Array.isArray(payload?.contents) ? payload.contents : [];
+  const chunks = [];
+  for (const content of contents) {
+    const parts = Array.isArray(content?.parts) ? content.parts : [];
+    for (const part of parts) {
+      if (part?.inlineData) return { hasInlineData: true, text: "" };
+      if (typeof part?.text === "string" && part.text.trim()) chunks.push(part.text);
+    }
+  }
+  return { hasInlineData: false, text: chunks.join("\n\n") };
+}
+
+async function callNvidiaOnce(promptText, apiKey, { jsonMode = false } = {}) {
+  const modelToUse = getNvidiaModel();
+  let response;
+  try {
+    response = await fetch(NVIDIA_API_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: modelToUse,
+        messages: [{ role: "user", content: promptText }],
+        temperature: 0.2,
+        max_tokens: 1024,
+        ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
+      }),
+      signal: AbortSignal.timeout(getTimeoutMs()),
+    });
+  } catch (cause) {
+    const timedOut = cause?.name === "TimeoutError" || cause?.name === "AbortError";
+    throw geminiError(
+      timedOut ? "NVIDIA AI request timed out" : "Could not reach NVIDIA AI",
+      timedOut ? "timeout" : "network_error",
+      { status: timedOut ? 504 : 502, isTransient: true, cause }
+    );
+  }
+
+  if (!response.ok) {
+    let errorText = "";
+    try {
+      errorText = await response.text();
+    } catch {
+      // status code is sufficient
+    }
+    const isQuota = isQuotaOrRateLimit(response.status, errorText);
+    const isTransient = isRetryableTransientStatus(response.status, errorText);
+    const isNotFound = response.status === 404;
+    const code = isNotFound
+      ? "model_not_found"
+      : isQuota
+        ? "quota_exhausted"
+        : isTransient
+          ? "provider_unavailable"
+          : "provider_error";
+    throw geminiError(`NVIDIA AI provider returned HTTP ${response.status}`, code, {
+      status: response.status,
+      isNotFound,
+      isQuota,
+      isTransient,
+    });
+  }
+
+  let data;
+  try {
+    data = await response.json();
+  } catch (cause) {
+    throw geminiError("NVIDIA AI returned an invalid response", "invalid_provider_response", {
+      status: 502,
+      cause,
+    });
+  }
+
+  const content = data?.choices?.[0]?.message?.content;
+  return typeof content === "string" ? content : "";
+}
+
+/** Call NVIDIA NIM (preferred when NVIDIA_API_KEY is set for text) or Gemini with bounded retries. */
 export async function callGemini(payload) {
+  const { hasInlineData, text } = extractTextFromGeminiPayload(payload);
+  const nvidiaKeys = getNvidiaApiKeys();
+  const jsonMode = payload?.generationConfig?.responseMimeType === "application/json";
+
+  if (!hasInlineData && text && nvidiaKeys.length > 0) {
+    const maxRetries = getMaxRetries();
+    let lastNvidiaError;
+    for (const key of nvidiaKeys.slice(0, MAX_KEY_ATTEMPTS)) {
+      for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+        try {
+          return await callNvidiaOnce(text, key, { jsonMode });
+        } catch (error) {
+          lastNvidiaError = error;
+          if ([400, 404, 422].includes(error.status)) break;
+          if (error.isTransient && attempt < maxRetries) {
+            await sleep(getRetryBaseMs() * 2 ** attempt);
+            continue;
+          }
+          break;
+        }
+      }
+    }
+    // Fall back to Gemini if configured; otherwise surface the NVIDIA error honestly.
+    if (getGeminiApiKeys().length === 0) {
+      throw lastNvidiaError || geminiError("NVIDIA AI request failed", "provider_error", { status: 502 });
+    }
+  }
+
   const keys = getGeminiApiKeys();
   if (!keys.length) throw notConfiguredError();
 
