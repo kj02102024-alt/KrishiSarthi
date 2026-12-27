@@ -48,6 +48,8 @@
       pool_create_btn: "Create Pool & Proceed to Wholesale",
       pool_combined_vol: "Combined Total Volume",
       pool_savings: "Estimated Freight Savings",
+      optional: "optional",
+      required: "required",
       pool_target_market: "Target Wholesale Mandi",
       pool_select_farmer: "Select for Pooling",
       pool_selected: "Selected for Pool",

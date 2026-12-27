@@ -193,6 +193,22 @@ async function deliverViaSmsWebhook(phone, otp, expiryMinutes, env) {
 }
 
 async function deliverOtp(phone, otp, expiryMinutes, { env = process.env, otpSender = null, useWhatsApp = true } = {}) {
+  // Presentation mode: OTP is generated and stored but never delivered externally.
+  // The OTP value is returned to the presenter so it can be entered on the client.
+  // Strictly gated by the explicit PRESENTATION_MODE=true environment setting.
+  // The existing production service has PRESENTATION_MODE=false and is unaffected.
+  if (env.PRESENTATION_MODE === 'true') {
+    return {
+      provider: 'presentation',
+      status: 'accepted',
+      accepted: true,
+      messageId: null,
+      error: null,
+      presentationOtp: otp,
+      deliveryNotice: 'Presentation mode — OTP not sent via SMS or WhatsApp.',
+    };
+  }
+
   if (typeof otpSender === 'function') {
     const custom = await otpSender(phone, otp, { expiryMinutes });
     return {
@@ -282,6 +298,20 @@ export async function sendOtp(phone, options = {}) {
     accepted: delivery.accepted,
     delivered: false, // Meta/SMS 2xx only means accepted; real delivery requires status callback.
     error: delivery.accepted ? null : delivery.error,
+    ...(delivery.presentationOtp !== undefined ? { presentationOtp: delivery.presentationOtp } : {}),
+    ...(delivery.deliveryNotice !== undefined ? { deliveryNotice: delivery.deliveryNotice } : {}),
+  };
+}
+
+/** Returns whether presentation mode is active and safe (non-production only). */
+export function getPresentationModeStatus(env = process.env) {
+  const enabled = env.PRESENTATION_MODE === 'true' && env.NODE_ENV !== 'production';
+  return {
+    enabled,
+    activeProvider: enabled ? 'presentation' : null,
+    notice: enabled
+      ? 'Presentation mode is active. OTPs are not delivered via SMS or WhatsApp. Disabled in production.'
+      : null,
   };
 }
 

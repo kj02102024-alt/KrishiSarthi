@@ -8,6 +8,7 @@ import {
   sendOtp,
   verifyOtpService,
   getOtpProviderStatus,
+  getPresentationModeStatus,
 } from '../services/otpService.js';
 
 const ROLES = ['Farmer', 'Consumer', 'Trader'];
@@ -139,6 +140,12 @@ export default function authRouter({ sessionManager, requireAuth, otpSender = nu
   router.get('/otp/status', (req, res) => {
     const env = req.app.locals.env;
     return res.json({ success: true, otp: getOtpProviderStatus(env) });
+  });
+
+  // Presentation mode status — safe for public consumption, no secrets leaked.
+  router.get('/presentation/status', (req, res) => {
+    const env = req.app.locals.env;
+    return res.json({ success: true, presentation: getPresentationModeStatus(env) });
   });
 
   router.post('/otp/send', requireDatabase, authOtpRateLimit, handleSendOtp);

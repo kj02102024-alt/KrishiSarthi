@@ -39,3 +39,5 @@ services:
         sync: false
       - key: ALLOW_DEMO_AUTH
         value: "false"
+      - key: PRESENTATION_MODE
+        value: "false"
