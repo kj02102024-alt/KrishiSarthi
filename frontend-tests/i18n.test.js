@@ -15,7 +15,8 @@ test('translator uses selected language and interpolates values', () => {
 test('translator falls back to English then key without altering user data', () => {
   const t = createTranslator('ta');
   assert.equal(t('definitely_missing_key'), 'definitely_missing_key');
-  assert.equal(t('quick_actions'), t('quick_actions', {}, 'en'));
+  assert.equal(t('definitely_missing_key', {}, 'Fallback text'), 'Fallback text');
+  assert.equal(t('quick_actions'), 'விரைவு செயல்கள்');
   const crop = 'சிறப்பு தக்காளி <script>';
   assert.equal(t('crop_value', { value: crop }), crop);
 });

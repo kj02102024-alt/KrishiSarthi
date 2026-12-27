@@ -305,3 +305,22 @@ test('WhatsApp 5-step SELL flow creates MongoDB listing visible on marketplace a
   await handleWhatsAppText({ from: '919876543399', senderName: 'Vikram', text: 'MY ORDERS' });
   assert.match(outboundMessages.at(-1).text, /no orders yet/i);
 });
+
+test('WhatsApp SELL step-by-step auto-parses a combined reply (e.g. "Tomatoes, 40kg, ₹35, Lucknow")', async () => {
+  const farmerAgent = request.agent(app);
+  await loginDemo(farmerAgent, { name: 'Combined Farmer', phone: '9876543388', role: 'Farmer', location: 'Lucknow' });
+
+  await handleWhatsAppText({ from: '919876543388', senderName: 'Combined', text: 'SELL' });
+  await handleWhatsAppText({ from: '919876543388', senderName: 'Combined', text: 'Tomatoes, 40kg, ₹35, Lucknow' });
+  assert.match(outboundMessages.at(-1).text, /Confirm Produce Listing/i);
+  assert.match(outboundMessages.at(-1).text, /\*Item:\* Tomatoes/);
+  assert.match(outboundMessages.at(-1).text, /\*Quantity:\* 40 Kg/);
+  assert.match(outboundMessages.at(-1).text, /\*Price:\* ₹35 \/ Kg/);
+  assert.match(outboundMessages.at(-1).text, /\*Location:\* Lucknow/);
+
+  await handleWhatsAppText({ from: '919876543388', senderName: 'Combined', text: 'CONFIRM' });
+  const created = await Listing.findOne({ item: 'Tomatoes', location: 'Lucknow' }).lean();
+  assert.ok(created);
+  assert.equal(created.quantity, 40);
+  assert.equal(created.unitPrice, 35);
+});

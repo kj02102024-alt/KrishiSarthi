@@ -410,11 +410,36 @@ async function handleActiveSession(session, from, text, user) {
   }
 
   if (session.step === 'listing_item') {
-    if (text.trim().length < 2) {
+    const trimmed = text.trim();
+    if (trimmed.length < 2) {
       await sendTextMessage(from, 'Please enter the crop or produce name (e.g. *Tomatoes*).');
       return true;
     }
-    draft.item = text.trim().slice(0, 120);
+    // If the farmer sends all details in one reply (e.g. "Tomatoes, 40kg, ₹35, Lucknow"), parse directly.
+    const combinedMatch = trimmed.match(
+      /^([^,₹0-9]+?)\s*[,\s]+(\d+(?:\.\d+)?)\s*(kg|kilo|quintal|qtl|ton|tonne|tonnes|piece|litre|liter)?\s*[,\s]+(?:at|for|@|rs\.?|₹)?\s*₹?\s*(\d+(?:\.\d+)?)\s*[,\s]+(?:in|at|from)?\s*([a-zA-Z\s]{2,})$/i,
+    );
+    let combinedDraft = parseListingCommand(`sell ${trimmed}`) || (combinedMatch ? {
+      item: combinedMatch[1].trim().slice(0, 120),
+      quantity: Number(combinedMatch[2]),
+      unit: normalizeUnit(combinedMatch[3], 'Kg'),
+      qty: `${Number(combinedMatch[2])} ${normalizeUnit(combinedMatch[3], 'Kg')}`,
+      unitPrice: Number(combinedMatch[4]),
+      location: combinedMatch[5].trim().slice(0, 160),
+    } : null);
+    if (!combinedDraft && appearsToBeListingIntent(trimmed)) {
+      try {
+        combinedDraft = parseListingJson(await extractListingFromText(trimmed));
+      } catch {
+        combinedDraft = null;
+      }
+    }
+    if (isCompleteListing(combinedDraft)) {
+      combinedDraft.rawMessage = trimmed;
+      await promptListingConfirmation(from, session.phone, combinedDraft);
+      return true;
+    }
+    draft.item = trimmed.slice(0, 120);
     await setSession(from, session.phone, 'listing_qty', draft);
     await sendTextMessage(from, `Great! How much *${draft.item}* do you have? Include unit (e.g. *50 Kg* or *10 Quintal*).`);
     return true;

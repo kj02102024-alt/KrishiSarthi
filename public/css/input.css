@@ -45,6 +45,7 @@
   .form-field-full { @apply md:col-span-2; }
   .form-label { @apply mb-1.5 block text-xs font-bold text-slate-600; }
   .form-control { @apply block min-h-11 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-800 shadow-sm outline-none transition placeholder:text-slate-400 hover:border-slate-300 focus:border-forest-500 focus:ring-4 focus:ring-forest-100; }
+  select.form-control { @apply h-11 truncate pr-8 leading-snug; }
   textarea.form-control { @apply resize-y; }
   .form-help { @apply mt-1.5 text-[11px] leading-4 text-slate-400; }
   .form-actions { @apply flex items-center justify-end gap-3 pt-2 md:col-span-2; }

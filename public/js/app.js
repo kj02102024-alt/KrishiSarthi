@@ -196,7 +196,9 @@ function updateNavigation() {
   });
   const titleKey = routes[state.route]?.title || 'nav_dashboard';
   document.getElementById('page-title').textContent = state.t(titleKey);
-  document.title = `${state.t(titleKey)} · KrishiSarthi`;
+  document.title = state.user
+    ? `${state.t(titleKey)} · KrishiSarthi`
+    : 'KrishiSarthi — Grow together. Trade smarter.';
 }
 
 function closeMobileNav() {
