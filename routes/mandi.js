@@ -3,13 +3,15 @@ import { asyncHandler, escapeRegExp } from '../utils/http.js';
 
 const router = Router();
 const SAMPLE_RATES = [
-  { crop: 'Wheat', mandi: 'Lucknow APMC', location: 'Uttar Pradesh', unit: 'Quintal', unitPrice: 2320, previousPrice: 2280 },
-  { crop: 'Paddy', mandi: 'Bareilly APMC', location: 'Uttar Pradesh', unit: 'Quintal', unitPrice: 2200, previousPrice: 2215 },
-  { crop: 'Potato', mandi: 'Agra Wholesale', location: 'Uttar Pradesh', unit: 'Quintal', unitPrice: 1480, previousPrice: 1420 },
-  { crop: 'Mustard', mandi: 'Kanpur Mandi', location: 'Uttar Pradesh', unit: 'Quintal', unitPrice: 5450, previousPrice: 5340 },
-  { crop: 'Onion', mandi: 'Nashik Hub', location: 'Maharashtra', unit: 'Quintal', unitPrice: 2600, previousPrice: 2520 },
-  { crop: 'Tomato', mandi: 'Sitapur Mandi', location: 'Uttar Pradesh', unit: 'Quintal', unitPrice: 1950, previousPrice: 1975 },
-  { crop: 'Soybean', mandi: 'Indore Mandi', location: 'Madhya Pradesh', unit: 'Quintal', unitPrice: 4600, previousPrice: 4505 },
+  { crop: 'Wheat (Sharbati)', mandi: 'Kanpur Grain Mandi', location: 'Uttar Pradesh', unit: 'Quintal', unitPrice: 2420, previousPrice: 2380 },
+  { crop: 'Paddy (Basmati 1121)', mandi: 'Lucknow APMC', location: 'Uttar Pradesh', unit: 'Quintal', unitPrice: 3850, previousPrice: 3790 },
+  { crop: 'Potato (Chipsona)', mandi: 'Agra Wholesale', location: 'Uttar Pradesh', unit: 'Quintal', unitPrice: 1520, previousPrice: 1460 },
+  { crop: 'Mustard (Yellow)', mandi: 'Kanpur Grain Mandi', location: 'Uttar Pradesh', unit: 'Quintal', unitPrice: 5480, previousPrice: 5410 },
+  { crop: 'Onion (Red)', mandi: 'Nashik Hub', location: 'Maharashtra', unit: 'Quintal', unitPrice: 2650, previousPrice: 2580 },
+  { crop: 'Tomato (Hybrid)', mandi: 'Sitapur Mandi', location: 'Uttar Pradesh', unit: 'Quintal', unitPrice: 2100, previousPrice: 2150 },
+  { crop: 'Kabuli Chana', mandi: 'Indore Mandi', location: 'Madhya Pradesh', unit: 'Quintal', unitPrice: 6200, previousPrice: 6080 },
+  { crop: 'Green Peas', mandi: 'Varanasi Mandi', location: 'Uttar Pradesh', unit: 'Quintal', unitPrice: 3400, previousPrice: 3320 },
+  { crop: 'Soybean', mandi: 'Indore Mandi', location: 'Madhya Pradesh', unit: 'Quintal', unitPrice: 4650, previousPrice: 4580 },
 ];
 
 router.get('/', asyncHandler(async (req, res) => {
@@ -44,7 +46,7 @@ router.get('/', asyncHandler(async (req, res) => {
     const regex = new RegExp(escapeRegExp(String(req.query.location).slice(0, 100)), 'i');
     rates = rates.filter(rate => regex.test(rate.mandi) || regex.test(rate.location));
   }
-  const lastUpdated = '2026-01-01T00:00:00.000Z';
+  const lastUpdated = '2026-12-27T06:00:00.000Z';
   res.json({
     success: true,
     rates: rates.map(rate => ({ ...rate, price: rate.unitPrice, change: rate.unitPrice - rate.previousPrice, trend: rate.unitPrice >= rate.previousPrice ? 'up' : 'down', lastUpdated, isDemo: true })),
