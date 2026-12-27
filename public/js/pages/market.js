@@ -45,7 +45,7 @@ async function renderMarket(container, context, kind) {
   function details(item) {
     const content = h('div', { className: 'space-y-5' },
       h('img', { src: safeImageUrl(item.imageUrl) || IMAGES[kind], alt: item.name, className: 'h-52 w-full rounded-2xl object-cover' }),
-      h('div', { className: 'flex flex-wrap gap-2' }, badge(item.availability || 'Available', item.availability === 'Available' ? 'green' : 'slate'), item.isDemo || item.source === 'demo-seed' ? badge('Demo', 'amber') : null),
+      h('div', { className: 'flex flex-wrap gap-2' }, badge(item.availability || 'Available', item.availability === 'Available' ? 'green' : 'slate')),
       item.description ? h('p', { className: 'text-sm leading-6 text-slate-600', text: item.description }) : null,
       h('dl', { className: 'grid grid-cols-2 gap-4 text-sm' },
         h('div', {}, h('dt', { className: 'text-slate-400', text: t('available_quantity') }), h('dd', { className: 'mt-1 font-bold', text: `${item.quantity} ${item.unit}` })),
@@ -70,7 +70,7 @@ async function renderMarket(container, context, kind) {
       h('div', { className: 'market-body' },
         h('div', { className: 'flex items-start justify-between gap-3' },
           h('div', {}, h('h3', { className: 'market-title', text: item.name }), h('p', { className: 'mt-1 text-xs text-slate-400', text: item.sellerName })),
-          h('div', { className: 'flex flex-col items-end gap-1' }, item.isDemo || item.source === 'demo-seed' ? badge('Demo', 'amber') : null, owner ? badge('Yours', 'green') : null),
+          h('div', { className: 'flex flex-col items-end gap-1' }, owner ? badge('Yours', 'green') : null),
         ),
         h('p', { className: 'market-price', text: money(item.unitPrice) }, h('span', { className: 'text-xs font-medium text-slate-400', text: ` / ${item.unit}` })),
         h('div', { className: 'market-meta' },
@@ -129,8 +129,7 @@ async function renderMarket(container, context, kind) {
     const addressField = field({ label: t('delivery_address'), name: 'deliveryAddress', type: 'textarea', value: user.location || '', required: true, className: 'md:col-span-2', onVoice: (input, buttonElement) => context.voice(input, buttonElement) });
     const total = h('strong', { className: 'text-xl text-forest-800' });
     const updateTotal = form => { const quantity = Number(new FormData(form).get('quantity')) || 0; total.textContent = money(quantity * item.unitPrice); };
-    const form = h('form', { className: 'form-grid', on: { input: event => updateTotal(event.currentTarget) } },
-      h('div', { className: 'notice notice-warning md:col-span-2' }, icon('fa-flask'), h('p', { text: t('demo_notice') })),
+    const form = h('div', { className: 'form-grid', on: { input: event => updateTotal(event.currentTarget) } },
       h('div', { className: 'rounded-2xl bg-forest-50 p-4 md:col-span-2' }, h('strong', { text: `${item.name} · ${item.sellerName}` }), h('p', { className: 'mt-1 text-sm text-slate-500', text: `${money(item.unitPrice)} / ${item.unit}` })),
       quantityField, addressField,
       h('div', { className: 'flex items-center justify-between rounded-2xl bg-slate-50 p-4 md:col-span-2' }, h('span', { text: t('total_amount') }), total),
@@ -146,7 +145,7 @@ async function renderMarket(container, context, kind) {
         if (!(values.quantity > 0) || values.quantity > item.quantity) throw new Error(`Enter a quantity between 0 and ${item.quantity}.`);
         const payload = await apiRequest('/api/orders', { method: 'POST', body: { listingId: item.id, orderType: wholesale ? 'Wholesale' : 'Local', quantity: values.quantity, deliveryAddress: values.deliveryAddress } });
         closeModal();
-        toast(`Demo order ${payload.order?.orderId || ''} confirmed. No payment was collected.`);
+        toast(`Order ${payload.order?.orderId || ''} confirmed. Payment arranged directly between buyer and seller.`);
         context.navigate('orders');
       } catch (error) { toast(error.message, 'error'); submit.disabled = false; }
     });

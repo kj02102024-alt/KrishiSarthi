@@ -41,7 +41,7 @@ export default async function render(container, context) {
     return h('article', { className: 'panel flex flex-col' },
       h('div', { className: 'flex items-start justify-between gap-2' },
         h('div', {}, h('p', { className: 'text-[10px] font-bold text-forest-500', text: batch.batchId || batch.id }), h('h3', { className: 'mt-1 panel-title', text: `${batch.origin} → ${batch.destination}` })),
-        h('div', { className: 'flex gap-1' }, batch.isDemo ? badge('Demo', 'amber') : null, badge(t(statusKey(batch.status), {}, batch.status), batch.status === 'Cancelled' ? 'red' : batch.status === 'Delivered' ? 'green' : 'blue')),
+        h('div', { className: 'flex gap-1' }, badge(t(statusKey(batch.status), {}, batch.status), batch.status === 'Cancelled' ? 'red' : batch.status === 'Delivered' ? 'green' : 'blue')),
       ),
       h('div', { className: 'my-4' }, progressBar(batch.pooledQuantity, batch.capacity, `${batch.pooledQuantity} / ${batch.capacity} Quintal pooled`)),
       h('div', { className: 'grid grid-cols-2 gap-3 text-xs text-slate-500' },

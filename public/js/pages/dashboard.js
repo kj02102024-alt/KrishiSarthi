@@ -174,7 +174,6 @@ export default async function render(container, context = {}) {
           h('p', { className: 'mt-2 max-w-2xl text-sm leading-6 text-forest-100', text: t('dashboard_intro', {}, 'Here is what is happening across your agricultural network.') }),
         ),
         h('div', { className: 'flex flex-wrap items-center gap-3' },
-          context.user?.source === 'demo' ? badge(t('demo_mode', {}, 'Development demo mode'), 'amber') : null,
           refreshButton,
         ),
       ),

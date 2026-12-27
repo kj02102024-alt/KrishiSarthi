@@ -1,6 +1,6 @@
 import { apiRequest } from './api.js';
 import { initAssistant } from './assistant.js';
-import { authFormPayload, clearRecaptcha, demoLogin, getPublicConfig, logout as authLogout, restoreSession, sendPhoneOtp, verifyPhoneOtp } from './authService.js';
+import { authFormPayload, clearRecaptcha, getPublicConfig, logout as authLogout, restoreSession, sendPhoneOtp, verifyPhoneOtp } from './authService.js';
 import { normalizeConfig, normalizeRoute, userInitials } from './appUtils.js';
 import { applyTranslations, createTranslator, persistLanguage, savedLanguage, SUPPORTED_LANGUAGES } from './i18n.js';
 import { button, clear, closeModal, emptyState, errorState, h, handleModalKeys, icon, openModal, confirmDialog, skeleton, toast } from './dom.js';
@@ -65,7 +65,6 @@ function authElements() {
     otpForm: document.getElementById('otp-form'),
     loading: document.getElementById('auth-loading'),
     error: document.getElementById('auth-error'),
-    demoArea: document.getElementById('demo-auth-area'),
     otpArea: document.getElementById('otp-auth-area'),
     otpNote: document.getElementById('otp-provider-note'),
   };
@@ -93,17 +92,16 @@ function profileFromAuthForm() {
 }
 
 async function configureAuth() {
-  const { form, loading, demoArea, otpArea, otpNote } = authElements();
+  const { form, loading, otpArea, otpNote } = authElements();
   loading.classList.add('hidden');
   form.classList.remove('hidden');
-  demoArea.classList.toggle('hidden', !state.config.demoAuthAllowed);
   const otpConfigured = Boolean(state.config.otp?.configured);
   const presentationEnabled = Boolean(state.config.presentation?.enabled);
   const canSendOtp = otpConfigured || presentationEnabled;
   if (otpArea) otpArea.classList.remove('hidden');
   if (otpNote) {
     if (presentationEnabled) {
-      otpNote.textContent = 'Presentation mode active for showcase accounts (9000000001, 9000000002, 9000000003).';
+      otpNote.textContent = 'OTP delivery configured for presentation showcase (OTPs are not delivered via SMS or WhatsApp).';
     } else if (otpConfigured) {
       const providerLabel = state.config.otp.activeProvider === 'sms_webhook' ? 'SMS provider' : 'WhatsApp Cloud API';
       otpNote.textContent = `OTP delivery configured via ${providerLabel} (5-min expiry).`;
@@ -129,10 +127,7 @@ function updateHeader() {
   clear(avatar);
   if (user.avatarUrl && /^https:\/\//.test(user.avatarUrl)) avatar.append(h('img', { src: user.avatarUrl, alt: '' }));
   else avatar.textContent = userInitials(user.name);
-  const demoBadge = document.getElementById('demo-environment-badge');
-  const isDemo = user.authMode === 'demo' || user.demo === true || state.config.demoAuthAllowed;
-  demoBadge.classList.add('hidden');
-  demoBadge.classList.toggle('sm:inline-flex', isDemo);
+
 }
 
 function setUser(user, { persistLocale = false } = {}) {
@@ -335,13 +330,22 @@ function bindAuth() {
   const otpForm = document.getElementById('otp-form');
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    const submit = document.getElementById('demo-login-button');
+    const submit = document.getElementById('otp-send-button');
     showAuthError('');
     setBusy(submit, true);
     try {
-      const user = await demoLogin(profileFromAuthForm());
-      if (!user) throw new Error('The server did not return an authenticated user.');
-      await enterApplication(user);
+      const result = await sendPhoneOtp(form.elements.phone.value);
+      const providerName = result.provider === 'presentation'
+        ? 'Presentation showcase'
+        : result.provider === 'sms_webhook'
+          ? 'SMS provider'
+          : 'WhatsApp Cloud API';
+      const destinationText = `OTP requested for ${result.destination} via ${providerName}. Valid for ${result.expiryMinutes || 5} minutes.`;
+      document.getElementById('otp-destination').textContent = destinationText;
+      form.classList.add('hidden');
+      otpForm.classList.remove('hidden');
+      startResendCooldown(result.resendCooldownSeconds || 30);
+      document.getElementById('otp-code').focus();
     } catch (error) { showAuthError(error.message); }
     finally { setBusy(submit, false); }
   });
@@ -357,9 +361,7 @@ function bindAuth() {
           ? 'SMS provider'
           : 'WhatsApp Cloud API';
       const destinationText = `OTP requested for ${result.destination} via ${providerName}. Valid for ${result.expiryMinutes || 5} minutes.`;
-      document.getElementById('otp-destination').textContent = result.presentationOtp
-        ? `${destinationText} Presentation OTP: ${result.presentationOtp}`
-        : destinationText;
+      document.getElementById('otp-destination').textContent = destinationText;
       form.classList.add('hidden');
       otpForm.classList.remove('hidden');
       startResendCooldown(result.resendCooldownSeconds || 30);
