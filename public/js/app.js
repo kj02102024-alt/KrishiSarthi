@@ -98,9 +98,13 @@ async function configureAuth() {
   form.classList.remove('hidden');
   demoArea.classList.toggle('hidden', !state.config.demoAuthAllowed);
   const otpConfigured = Boolean(state.config.otp?.configured);
+  const presentationEnabled = Boolean(state.config.presentation?.enabled);
+  const canSendOtp = otpConfigured || presentationEnabled;
   if (otpArea) otpArea.classList.remove('hidden');
   if (otpNote) {
-    if (otpConfigured) {
+    if (presentationEnabled) {
+      otpNote.textContent = 'Presentation mode active for showcase accounts (9000000001, 9000000002, 9000000003).';
+    } else if (otpConfigured) {
       const providerLabel = state.config.otp.activeProvider === 'sms_webhook' ? 'SMS provider' : 'WhatsApp Cloud API';
       otpNote.textContent = `OTP delivery configured via ${providerLabel} (5-min expiry).`;
     } else {
@@ -108,8 +112,8 @@ async function configureAuth() {
     }
   }
   const sendBtn = document.getElementById('otp-send-button');
-  if (sendBtn) sendBtn.disabled = !otpConfigured;
-  if (!state.config.demoAuthAllowed && !otpConfigured) {
+  if (sendBtn) sendBtn.disabled = !canSendOtp;
+  if (!state.config.demoAuthAllowed && !canSendOtp) {
     showAuthError(`${state.t('not_configured')}: no authentication method is currently available.`);
   } else {
     showAuthError('');
@@ -347,8 +351,15 @@ function bindAuth() {
     try {
       const phone = form.elements.phone.value;
       const result = await sendPhoneOtp(phone);
-      const providerName = result.provider === 'sms_webhook' ? 'SMS provider' : 'WhatsApp Cloud API';
-      document.getElementById('otp-destination').textContent = `OTP requested for ${result.destination} via ${providerName}. Valid for ${result.expiryMinutes || 5} minutes.`;
+      const providerName = result.provider === 'presentation'
+        ? 'Presentation showcase'
+        : result.provider === 'sms_webhook'
+          ? 'SMS provider'
+          : 'WhatsApp Cloud API';
+      const destinationText = `OTP requested for ${result.destination} via ${providerName}. Valid for ${result.expiryMinutes || 5} minutes.`;
+      document.getElementById('otp-destination').textContent = result.presentationOtp
+        ? `${destinationText} Presentation OTP: ${result.presentationOtp}`
+        : destinationText;
       form.classList.add('hidden');
       otpForm.classList.remove('hidden');
       startResendCooldown(result.resendCooldownSeconds || 30);

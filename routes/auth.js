@@ -9,6 +9,7 @@ import {
   verifyOtpService,
   getOtpProviderStatus,
   getPresentationModeStatus,
+  isPresentationShowcasePhone,
 } from '../services/otpService.js';
 
 const ROLES = ['Farmer', 'Consumer', 'Trader'];
@@ -82,6 +83,12 @@ export default function authRouter({ sessionManager, requireAuth, otpSender = nu
         });
       }
 
+      const includePresentationOtp =
+        env.PRESENTATION_MODE === 'true' &&
+        result.provider === 'presentation' &&
+        isPresentationShowcasePhone(phone) &&
+        Boolean(result.presentationOtp);
+
       return res.json({
         success: true,
         sent: true,
@@ -92,6 +99,12 @@ export default function authRouter({ sessionManager, requireAuth, otpSender = nu
         expiresAt: result.expiresAt,
         expiryMinutes: result.expiryMinutes,
         resendCooldownSeconds: result.resendCooldownSeconds,
+        ...(includePresentationOtp
+          ? {
+              presentationOtp: result.presentationOtp,
+              deliveryNotice: result.deliveryNotice,
+            }
+          : {}),
       });
     } catch (error) {
       if (error.code === 'OTP_RESEND_COOLDOWN') {

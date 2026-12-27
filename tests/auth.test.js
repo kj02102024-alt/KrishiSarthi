@@ -220,3 +220,96 @@ test('public config exposes honest feature state without leaking credentials', a
   assert.equal(JSON.stringify(response.body).includes('PRIVATE_KEY'), false);
   assert.equal(JSON.stringify(response.body).includes('SESSION_SECRET'), false);
 });
+
+test('presentation mode issues OTP ONLY for the 3 showcase numbers and never for arbitrary numbers', async () => {
+  const { createApp } = await import('../app.js');
+  const presApp = createApp({
+    env: {
+      NODE_ENV: 'production',
+      PRESENTATION_MODE: 'true',
+      ALLOW_DEMO_AUTH: 'false',
+      TRUST_PROXY: 'true',
+      SESSION_SECRET: 'test-session-secret-that-is-at-least-32-chars',
+      OTP_SECRET: 'test-otp-secret-that-is-at-least-32-chars-long',
+    },
+  });
+
+  // Public config & presentation status reflect presentation mode without demo auth
+  const pubRes = await request(presApp).get('/api/config/public');
+  assert.equal(pubRes.status, 200);
+  assert.equal(pubRes.body.demoAuthAllowed, false);
+  assert.equal(pubRes.body.presentation.enabled, true);
+  assert.equal(pubRes.body.presentation.showcaseOnly, true);
+
+  const statusRes = await request(presApp).get('/api/auth/presentation/status');
+  assert.equal(statusRes.status, 200);
+  assert.equal(statusRes.body.presentation.enabled, true);
+
+  // Demo auth remains disabled in production
+  const demoRes = await request(presApp).post('/api/auth/demo').send({
+    name: 'Demo Farmer', phone: '9000000001', role: 'Farmer',
+  });
+  assert.equal(demoRes.status, 404);
+
+  // Arbitrary / real user phone MUST NOT receive presentation OTP
+  const arbitraryRes = await request(presApp).post('/api/auth/otp/send').send({ phone: '9876543210' });
+  assert.equal(arbitraryRes.status, 503);
+  assert.equal(arbitraryRes.body.success, false);
+  assert.equal(arbitraryRes.body.code, 'OTP_PROVIDER_NOT_CONFIGURED');
+  assert.equal('presentationOtp' in arbitraryRes.body, false);
+  assert.equal('otp' in arbitraryRes.body, false);
+
+  // Showcase phone numbers (9000000001, 9000000002, 9000000003) receive presentation OTP and can verify
+  const showcaseCases = [
+    { phone: '9000000001', name: 'Demo Farmer', role: 'Farmer' },
+    { phone: '9000000002', name: 'Demo Buyer', role: 'Consumer' },
+    { phone: '9000000003', name: 'Demo Trader', role: 'Trader' },
+  ];
+
+  for (const sc of showcaseCases) {
+    const agent = request.agent(presApp);
+    const sendRes = await agent.post('/api/auth/otp/send').send({ phone: sc.phone });
+    assert.equal(sendRes.status, 200);
+    assert.equal(sendRes.body.provider, 'presentation');
+    assert.match(sendRes.body.presentationOtp, /^\d{6}$/);
+
+    // Wrong OTP still increments attempts and fails
+    const wrongOtp = sendRes.body.presentationOtp === '123456' ? '654321' : '123456';
+    const badVerify = await agent.post('/api/auth/otp/verify').send({ phone: sc.phone, otp: wrongOtp });
+    assert.equal(badVerify.status, 400);
+    assert.equal(badVerify.body.remainingAttempts, 2);
+
+    // Valid OTP verifies, sets session, and is single-use
+    const verifyRes = await agent.post('/api/auth/otp/verify').send({
+      phone: sc.phone,
+      otp: sendRes.body.presentationOtp,
+      name: sc.name,
+      role: sc.role,
+    });
+    assert.equal(verifyRes.status, 200);
+    assert.equal(verifyRes.body.authenticated, true);
+    assert.equal(verifyRes.body.user.role, sc.role);
+
+    const replayRes = await agent.post('/api/auth/otp/verify').send({
+      phone: sc.phone,
+      otp: sendRes.body.presentationOtp,
+    });
+    assert.equal(replayRes.status, 400);
+    assert.equal(replayRes.body.code, 'OTP_NOT_FOUND');
+  }
+});
+
+test('PRESENTATION_MODE=false never exposes presentationOtp even for showcase phones', async () => {
+  const { createApp } = await import('../app.js');
+  const prodApp = createApp({
+    env: {
+      NODE_ENV: 'production',
+      PRESENTATION_MODE: 'false',
+      ALLOW_DEMO_AUTH: 'false',
+      SESSION_SECRET: 'test-session-secret-that-is-at-least-32-chars',
+    },
+  });
+  const res = await request(prodApp).post('/api/auth/otp/send').send({ phone: '9000000001' });
+  assert.equal(res.status, 503);
+  assert.equal('presentationOtp' in res.body, false);
+});

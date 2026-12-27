@@ -6,6 +6,12 @@ const DEFAULT_OTP_LENGTH = 6;
 const DEFAULT_OTP_EXPIRY_MINUTES = 5;
 const DEFAULT_OTP_MAX_ATTEMPTS = 3;
 const DEFAULT_RESEND_COOLDOWN_SECONDS = 30;
+export const PRESENTATION_SHOWCASE_PHONES = Object.freeze(['9000000001', '9000000002', '9000000003']);
+
+export function isPresentationShowcasePhone(phone) {
+  const clean = normalizeIndianMobile(phone);
+  return Boolean(clean && PRESENTATION_SHOWCASE_PHONES.includes(clean));
+}
 
 const otpSchema = new mongoose.Schema(
   {
@@ -193,11 +199,10 @@ async function deliverViaSmsWebhook(phone, otp, expiryMinutes, env) {
 }
 
 async function deliverOtp(phone, otp, expiryMinutes, { env = process.env, otpSender = null, useWhatsApp = true } = {}) {
-  // Presentation mode: OTP is generated and stored but never delivered externally.
-  // The OTP value is returned to the presenter so it can be entered on the client.
-  // Strictly gated by the explicit PRESENTATION_MODE=true environment setting.
-  // The existing production service has PRESENTATION_MODE=false and is unaffected.
-  if (env.PRESENTATION_MODE === 'true') {
+  // Presentation mode: OTP is generated and stored in MongoDB, never delivered externally.
+  // Strictly restricted to PRESENTATION_MODE=true AND the three seeded showcase numbers.
+  // Arbitrary or real user phone numbers never receive a presentation OTP.
+  if (env.PRESENTATION_MODE === 'true' && isPresentationShowcasePhone(phone)) {
     return {
       provider: 'presentation',
       status: 'accepted',
@@ -205,7 +210,7 @@ async function deliverOtp(phone, otp, expiryMinutes, { env = process.env, otpSen
       messageId: null,
       error: null,
       presentationOtp: otp,
-      deliveryNotice: 'Presentation mode — OTP not sent via SMS or WhatsApp.',
+      deliveryNotice: 'Presentation mode — OTP for showcase account only (not sent via SMS or WhatsApp).',
     };
   }
 
@@ -303,14 +308,15 @@ export async function sendOtp(phone, options = {}) {
   };
 }
 
-/** Returns whether presentation mode is active and safe (non-production only). */
+/** Returns whether presentation mode is active (strictly showcase-phone-allowlisted). */
 export function getPresentationModeStatus(env = process.env) {
-  const enabled = env.PRESENTATION_MODE === 'true' && env.NODE_ENV !== 'production';
+  const enabled = env.PRESENTATION_MODE === 'true';
   return {
     enabled,
     activeProvider: enabled ? 'presentation' : null,
+    showcaseOnly: true,
     notice: enabled
-      ? 'Presentation mode is active. OTPs are not delivered via SMS or WhatsApp. Disabled in production.'
+      ? 'Presentation mode is active for seeded showcase accounts only. OTPs are not delivered via SMS or WhatsApp.'
       : null,
   };
 }
