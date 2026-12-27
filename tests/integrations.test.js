@@ -217,7 +217,7 @@ test("Gemini uses the supported default model and returns the provider response"
 
   const reply = await callGemini({ contents: [{ parts: [{ text: "Hello" }] }] });
   assert.equal(reply, "Provider answer");
-  assert.match(requestUrl, /gemini-2\.5-flash:generateContent/);
+  assert.match(requestUrl, /gemini-3\.5-flash-lite:generateContent/);
   assert.equal(requestOptions.headers["x-goog-api-key"], "test-server-key");
   assert.equal(requestUrl.includes("test-server-key"), false);
 });
