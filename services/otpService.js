@@ -201,7 +201,7 @@ async function deliverViaSmsWebhook(phone, otp, expiryMinutes, env) {
 async function deliverOtp(phone, otp, expiryMinutes, { env = process.env, otpSender = null, useWhatsApp = true } = {}) {
   // Presentation mode: OTP is generated and stored in MongoDB, never delivered externally.
   // Strictly restricted to PRESENTATION_MODE=true AND the three seeded showcase numbers.
-  // Arbitrary or real user phone numbers never receive a presentation OTP.
+  // Arbitrary or real user phone numbers never enter presentation mode.
   if (env.PRESENTATION_MODE === 'true' && isPresentationShowcasePhone(phone)) {
     return {
       provider: 'presentation',
@@ -209,8 +209,6 @@ async function deliverOtp(phone, otp, expiryMinutes, { env = process.env, otpSen
       accepted: true,
       messageId: null,
       error: null,
-      presentationOtp: otp,
-      deliveryNotice: 'Presentation mode — OTP for showcase account only (not sent via SMS or WhatsApp).',
     };
   }
 
@@ -292,6 +290,12 @@ export async function sendOtp(phone, options = {}) {
     deliveryMessageId: delivery.messageId,
   });
 
+  if (env.PRESENTATION_MODE === 'true' && delivery.provider === 'presentation' && isPresentationShowcasePhone(cleanPhone)) {
+    console.log(
+      `[KRISHISARTHI PRESENTATION OTP] phone=+91${cleanPhone} otp=${otp} expiresAt=${stored.expiryAt.toISOString()} maxAttempts=${stored.maxAttempts}`,
+    );
+  }
+
   return {
     phone: cleanPhone,
     otpLength: DEFAULT_OTP_LENGTH,
@@ -303,8 +307,6 @@ export async function sendOtp(phone, options = {}) {
     accepted: delivery.accepted,
     delivered: false, // Meta/SMS 2xx only means accepted; real delivery requires status callback.
     error: delivery.accepted ? null : delivery.error,
-    ...(delivery.presentationOtp !== undefined ? { presentationOtp: delivery.presentationOtp } : {}),
-    ...(delivery.deliveryNotice !== undefined ? { deliveryNotice: delivery.deliveryNotice } : {}),
   };
 }
 

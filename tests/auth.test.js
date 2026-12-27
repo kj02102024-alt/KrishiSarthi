@@ -259,47 +259,90 @@ test('presentation mode issues OTP ONLY for the 3 showcase numbers and never for
   assert.equal('presentationOtp' in arbitraryRes.body, false);
   assert.equal('otp' in arbitraryRes.body, false);
 
-  // Showcase phone numbers (9000000001, 9000000002, 9000000003) receive presentation OTP and can verify
+  // Showcase phone numbers (9000000001, 9000000002, 9000000003) log OTP server-side, never in HTTP response
   const showcaseCases = [
     { phone: '9000000001', name: 'Demo Farmer', role: 'Farmer' },
     { phone: '9000000002', name: 'Demo Buyer', role: 'Consumer' },
     { phone: '9000000003', name: 'Demo Trader', role: 'Trader' },
   ];
 
-  for (const sc of showcaseCases) {
-    const agent = request.agent(presApp);
-    const sendRes = await agent.post('/api/auth/otp/send').send({ phone: sc.phone });
-    assert.equal(sendRes.status, 200);
-    assert.equal(sendRes.body.provider, 'presentation');
-    assert.match(sendRes.body.presentationOtp, /^\d{6}$/);
+  const origLog = console.log;
+  const capturedLogs = [];
+  console.log = (...args) => capturedLogs.push(args.join(' '));
+  try {
+    for (const sc of showcaseCases) {
+      capturedLogs.length = 0;
+      const agent = request.agent(presApp);
+      const sendRes = await agent.post('/api/auth/otp/send').send({ phone: sc.phone });
+      assert.equal(sendRes.status, 200);
+      assert.equal(sendRes.body.provider, 'presentation');
+      assert.equal('presentationOtp' in sendRes.body, false);
+      assert.equal('otp' in sendRes.body, false);
 
-    // Wrong OTP still increments attempts and fails
-    const wrongOtp = sendRes.body.presentationOtp === '123456' ? '654321' : '123456';
-    const badVerify = await agent.post('/api/auth/otp/verify').send({ phone: sc.phone, otp: wrongOtp });
-    assert.equal(badVerify.status, 400);
-    assert.equal(badVerify.body.remainingAttempts, 2);
+      const logLine = capturedLogs.find((line) => line.includes('[KRISHISARTHI PRESENTATION OTP]') && line.includes(sc.phone));
+      assert.ok(logLine, 'Expected server-side presentation OTP log line');
+      const otpMatch = logLine.match(/otp=(\d{6})/);
+      assert.ok(otpMatch, 'Expected 6-digit OTP in presentation log line');
+      const loggedOtp = otpMatch[1];
 
-    // Valid OTP verifies, sets session, and is single-use
-    const verifyRes = await agent.post('/api/auth/otp/verify').send({
-      phone: sc.phone,
-      otp: sendRes.body.presentationOtp,
-      name: sc.name,
-      role: sc.role,
+      // Wrong OTP still increments attempts and fails
+      const wrongOtp = loggedOtp === '123456' ? '654321' : '123456';
+      const badVerify = await agent.post('/api/auth/otp/verify').send({ phone: sc.phone, otp: wrongOtp });
+      assert.equal(badVerify.status, 400);
+      assert.equal(badVerify.body.remainingAttempts, 2);
+
+      // Valid OTP from server log verifies, sets session, and is single-use
+      const verifyRes = await agent.post('/api/auth/otp/verify').send({
+        phone: sc.phone,
+        otp: loggedOtp,
+        name: sc.name,
+        role: sc.role,
+      });
+      assert.equal(verifyRes.status, 200);
+      assert.equal(verifyRes.body.authenticated, true);
+      assert.equal(verifyRes.body.user.role, sc.role);
+
+      const replayRes = await agent.post('/api/auth/otp/verify').send({
+        phone: sc.phone,
+        otp: loggedOtp,
+      });
+      assert.equal(replayRes.status, 400);
+      assert.equal(replayRes.body.code, 'OTP_NOT_FOUND');
+    }
+
+    // Resend invalidates previous OTP for the same showcase number
+    const resendApp = createApp({
+      env: {
+        NODE_ENV: 'production',
+        PRESENTATION_MODE: 'true',
+        ALLOW_DEMO_AUTH: 'false',
+        TRUST_PROXY: 'true',
+        SESSION_SECRET: 'test-session-secret-that-is-at-least-32-chars',
+        OTP_SECRET: 'test-otp-secret-that-is-at-least-32-chars-long',
+      },
     });
-    assert.equal(verifyRes.status, 200);
-    assert.equal(verifyRes.body.authenticated, true);
-    assert.equal(verifyRes.body.user.role, sc.role);
+    capturedLogs.length = 0;
+    await OtpRecord.deleteMany({ phone: '9000000001' });
+    await request(resendApp).post('/api/auth/otp/send').send({ phone: '9000000001' });
+    const firstOtp = capturedLogs.find((l) => l.includes('9000000001')).match(/otp=(\d{6})/)[1];
 
-    const replayRes = await agent.post('/api/auth/otp/verify').send({
-      phone: sc.phone,
-      otp: sendRes.body.presentationOtp,
-    });
-    assert.equal(replayRes.status, 400);
-    assert.equal(replayRes.body.code, 'OTP_NOT_FOUND');
+    // Simulate cooldown elapsed so resend succeeds
+    await OtpRecord.updateOne({ phone: '9000000001' }, { $set: { lastSentAt: new Date(Date.now() - 35000) } });
+    capturedLogs.length = 0;
+    await request(resendApp).post('/api/auth/otp/send').send({ phone: '9000000001' });
+    const secondOtp = capturedLogs.find((l) => l.includes('9000000001')).match(/otp=(\d{6})/)[1];
+    if (firstOtp !== secondOtp) {
+      const oldVerify = await request(resendApp).post('/api/auth/otp/verify').send({ phone: '9000000001', otp: firstOtp });
+      assert.equal(oldVerify.status, 400);
+    }
+    const newVerify = await request(resendApp).post('/api/auth/otp/verify').send({ phone: '9000000001', otp: secondOtp });
+    assert.equal(newVerify.status, 200);
+  } finally {
+    console.log = origLog;
   }
 });
 
-test('PRESENTATION_MODE=false never exposes presentationOtp even for showcase phones', async () => {
+test('PRESENTATION_MODE=false never exposes or logs presentationOtp even for showcase phones', async () => {
   const { createApp } = await import('../app.js');
   const prodApp = createApp({
     env: {
@@ -309,7 +352,15 @@ test('PRESENTATION_MODE=false never exposes presentationOtp even for showcase ph
       SESSION_SECRET: 'test-session-secret-that-is-at-least-32-chars',
     },
   });
-  const res = await request(prodApp).post('/api/auth/otp/send').send({ phone: '9000000001' });
-  assert.equal(res.status, 503);
-  assert.equal('presentationOtp' in res.body, false);
+  const origLog = console.log;
+  const capturedLogs = [];
+  console.log = (...args) => capturedLogs.push(args.join(' '));
+  try {
+    const res = await request(prodApp).post('/api/auth/otp/send').send({ phone: '9000000001' });
+    assert.equal(res.status, 503);
+    assert.equal('presentationOtp' in res.body, false);
+    assert.equal(capturedLogs.some((l) => l.includes('[KRISHISARTHI PRESENTATION OTP]')), false);
+  } finally {
+    console.log = origLog;
+  }
 });

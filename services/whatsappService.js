@@ -463,7 +463,7 @@ function summarizeNotifications(results) {
 export async function sendOrderConfirmation(order) {
   if (!order) return result("invalid_order", isWhatsAppConfigured());
 
-  const appBaseUrl = process.env.APP_URL || "https://krishisarthi.org";
+  const appBaseUrl = process.env.APP_URL || "https://krishisarthi-xb2y.onrender.com";
   const trackingLink = `${appBaseUrl}/#sec-orders`;
   const buyerText = `🌱 *KrishiSarthi Order Confirmation*
 

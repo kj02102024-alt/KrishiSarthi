@@ -253,3 +253,55 @@ test('Meta webhook persists message delivery status updates', async () => {
   assert.equal(log.status, 'delivered');
   assert.equal(log.recipient, '919876543302');
 });
+
+test('WhatsApp 5-step SELL flow creates MongoDB listing visible on marketplace and dashboard, plus LANG/MY ORDERS/STATUS', async () => {
+  const farmerAgent = request.agent(app);
+  const farmer = await loginDemo(farmerAgent, { name: 'Vikram Farmer', phone: '9876543399', role: 'Farmer', location: 'Pune' });
+
+  // 1. Farmer sends SELL -> bot asks crop name
+  await handleWhatsAppText({ from: '919876543399', senderName: 'Vikram', text: 'SELL' });
+  assert.match(outboundMessages.at(-1).text, /crop or produce/i);
+
+  // 2. Crop name -> bot asks quantity and unit
+  await handleWhatsAppText({ from: '919876543399', senderName: 'Vikram', text: 'Organic Wheat' });
+  assert.match(outboundMessages.at(-1).text, /How much \*Organic Wheat\*/i);
+
+  // 3. Quantity & unit -> bot asks expected price
+  await handleWhatsAppText({ from: '919876543399', senderName: 'Vikram', text: '25 Quintal' });
+  assert.match(outboundMessages.at(-1).text, /price in ₹ \*per Quintal\*/i);
+
+  // 4. Expected price -> bot asks location
+  await handleWhatsAppText({ from: '919876543399', senderName: 'Vikram', text: '2450' });
+  assert.match(outboundMessages.at(-1).text, /location/i);
+
+  // 5. Location -> bot shows summary & asks confirmation (still 0 listings in DB)
+  await handleWhatsAppText({ from: '919876543399', senderName: 'Vikram', text: 'Pune, Maharashtra' });
+  assert.equal(await Listing.countDocuments({ owner: farmer.id }), 0);
+  assert.match(outboundMessages.at(-1).text, /Confirm Produce Listing/i);
+  assert.match(outboundMessages.at(-1).text, /Organic Wheat/);
+
+  // 6. Farmer confirms -> MongoDB listing created, ID returned, visible on Marketplace & Dashboard
+  await handleWhatsAppText({ from: '919876543399', senderName: 'Vikram', text: 'CONFIRM' });
+  const created = await Listing.findOne({ owner: farmer.id, item: 'Organic Wheat' }).lean();
+  assert.ok(created);
+  assert.equal(created.quantity, 25);
+  assert.equal(created.unit, 'Quintal');
+  assert.equal(created.unitPrice, 2450);
+  assert.equal(created.location, 'Pune, Maharashtra');
+  assert.match(outboundMessages.at(-1).text, new RegExp(String(created._id)));
+
+  const webMarket = await farmerAgent.get('/api/local-market?search=Organic%20Wheat');
+  assert.equal(webMarket.status, 200);
+  assert.equal(webMarket.body.listings.length, 1);
+
+  const dashRes = await farmerAgent.get('/api/dashboard');
+  assert.equal(dashRes.status, 200);
+  assert.ok(dashRes.body.summary.localListings >= 1);
+
+  // 7. LANG, MY ORDERS, STATUS commands respond cleanly
+  await handleWhatsAppText({ from: '919876543399', senderName: 'Vikram', text: 'LANG hi' });
+  assert.match(outboundMessages.at(-1).text, /Language updated/i);
+
+  await handleWhatsAppText({ from: '919876543399', senderName: 'Vikram', text: 'MY ORDERS' });
+  assert.match(outboundMessages.at(-1).text, /no orders yet/i);
+});

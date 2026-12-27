@@ -101,7 +101,7 @@ async function configureAuth() {
   if (otpArea) otpArea.classList.remove('hidden');
   if (otpNote) {
     if (presentationEnabled) {
-      otpNote.textContent = 'OTP delivery configured for presentation showcase (OTPs are not delivered via SMS or WhatsApp).';
+      otpNote.textContent = 'OTP verification enabled (5-min expiry).';
     } else if (otpConfigured) {
       const providerLabel = state.config.otp.activeProvider === 'sms_webhook' ? 'SMS provider' : 'WhatsApp Cloud API';
       otpNote.textContent = `OTP delivery configured via ${providerLabel} (5-min expiry).`;
@@ -335,11 +335,11 @@ function bindAuth() {
     setBusy(submit, true);
     try {
       const result = await sendPhoneOtp(form.elements.phone.value);
-      const providerName = result.provider === 'presentation'
-        ? 'Presentation showcase'
-        : result.provider === 'sms_webhook'
-          ? 'SMS provider'
-          : 'WhatsApp Cloud API';
+      const providerName = result.provider === 'sms_webhook'
+        ? 'SMS provider'
+        : result.provider === 'whatsapp'
+          ? 'WhatsApp Cloud API'
+          : 'KrishiSarthi OTP';
       const destinationText = `OTP requested for ${result.destination} via ${providerName}. Valid for ${result.expiryMinutes || 5} minutes.`;
       document.getElementById('otp-destination').textContent = destinationText;
       form.classList.add('hidden');
@@ -355,11 +355,11 @@ function bindAuth() {
     try {
       const phone = form.elements.phone.value;
       const result = await sendPhoneOtp(phone);
-      const providerName = result.provider === 'presentation'
-        ? 'Presentation showcase'
-        : result.provider === 'sms_webhook'
-          ? 'SMS provider'
-          : 'WhatsApp Cloud API';
+      const providerName = result.provider === 'sms_webhook'
+        ? 'SMS provider'
+        : result.provider === 'whatsapp'
+          ? 'WhatsApp Cloud API'
+          : 'KrishiSarthi OTP';
       const destinationText = `OTP requested for ${result.destination} via ${providerName}. Valid for ${result.expiryMinutes || 5} minutes.`;
       document.getElementById('otp-destination').textContent = destinationText;
       form.classList.add('hidden');

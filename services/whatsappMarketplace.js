@@ -377,6 +377,7 @@ async function publishDraftListing(from, user, draft, rawMessage = '') {
   await sendTextMessage(
     from,
     `✅ *Listing Published on KrishiSarthi*\n\n`
+      + `🆔 *Listing ID:* ${listing._id}\n`
       + `🔖 *Ref:* ${shortRef(listing._id)}\n`
       + `🌾 *Item:* ${listing.item}\n`
       + `📦 *Quantity:* ${listing.quantity} ${listing.unit}\n`

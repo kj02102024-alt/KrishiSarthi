@@ -129,7 +129,7 @@ async function renderMarket(container, context, kind) {
     const addressField = field({ label: t('delivery_address'), name: 'deliveryAddress', type: 'textarea', value: user.location || '', required: true, className: 'md:col-span-2', onVoice: (input, buttonElement) => context.voice(input, buttonElement) });
     const total = h('strong', { className: 'text-xl text-forest-800' });
     const updateTotal = form => { const quantity = Number(new FormData(form).get('quantity')) || 0; total.textContent = money(quantity * item.unitPrice); };
-    const form = h('div', { className: 'form-grid', on: { input: event => updateTotal(event.currentTarget) } },
+    const form = h('form', { className: 'form-grid', on: { input: event => updateTotal(event.currentTarget) } },
       h('div', { className: 'rounded-2xl bg-forest-50 p-4 md:col-span-2' }, h('strong', { text: `${item.name} · ${item.sellerName}` }), h('p', { className: 'mt-1 text-sm text-slate-500', text: `${money(item.unitPrice)} / ${item.unit}` })),
       quantityField, addressField,
       h('div', { className: 'flex items-center justify-between rounded-2xl bg-slate-50 p-4 md:col-span-2' }, h('span', { text: t('total_amount') }), total),
